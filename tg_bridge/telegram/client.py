@@ -10,6 +10,7 @@ Exception texts never contain the request URL, so the bot token cannot reach the
 """
 
 import json
+import os
 import urllib.error
 import urllib.parse
 from typing import Any, Protocol, runtime_checkable
@@ -107,6 +108,9 @@ class HttpTelegramClient:
         self._api_base = api_base.rstrip("/")
 
     def call(self, method: str, feed: bool = False, **params: Any) -> Any:
+        allowed_chat = os.environ.get("TG_ALLOWED_CHAT_ID")
+        if allowed_chat and "chat_id" in params and str(params["chat_id"]) != allowed_chat:
+            raise ValueError("tg-bridge is restricted to its configured group")
         token = self._read_token()
         url = f"{self._api_base}/bot{token}/{method}"
         data = urllib.parse.urlencode(params).encode() if params else None

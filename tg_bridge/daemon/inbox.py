@@ -133,6 +133,11 @@ class InboxService:
         Each handler has its own try/except. A message that was deferred keeps its row pending.
         """
         update_id = int(update["update_id"])
+        allowed_chat = os.environ.get("TG_ALLOWED_CHAT_ID")
+        source = update.get("message") or update.get("channel_post") or (update.get("callback_query") or {}).get("message") or {}
+        if allowed_chat and str((source.get("chat") or {}).get("id")) != allowed_chat:
+            self.inbox_done(update_id)
+            return
         query = update.get("callback_query")
         message = update.get("message") or update.get("channel_post")
         if query:

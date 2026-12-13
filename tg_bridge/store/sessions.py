@@ -20,7 +20,7 @@ from dataclasses import dataclass, fields
 from tg_bridge.clock import Clock, utc_stamp
 from tg_bridge.store.db import Database
 
-KNOWN_BACKENDS = ("claude", "codex")
+KNOWN_BACKENDS = ("claude", "codex", "agy")
 FIRST_TEXT_CHARS = 60
 HISTORY_LIST_LIMIT = 8
 _SESSION_COLUMNS = frozenset({"mode", "model", "launcher_pick", "cwd", "title", "backend"})

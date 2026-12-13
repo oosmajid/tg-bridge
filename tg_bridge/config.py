@@ -20,7 +20,8 @@ from tg_bridge.paths import Paths
 
 BACKEND_CLAUDE = "claude"
 BACKEND_CODEX = "codex"
-KNOWN_BACKENDS = (BACKEND_CLAUDE, BACKEND_CODEX)
+BACKEND_AGY = "agy"
+KNOWN_BACKENDS = (BACKEND_CLAUDE, BACKEND_CODEX, BACKEND_AGY)
 TRANSPORT_PRINT = "print"
 TRANSPORT_TUI = "tui"
 TRANSPORTS = (TRANSPORT_PRINT, TRANSPORT_TUI)
@@ -29,6 +30,7 @@ SECTION_AGENT = "agent_launchers"
 DEFAULT_MODE = "bypassPermissions"
 CLAUDE_CONFIG_DIR = "~/.claude"
 CODEX_CONFIG_DIR = "~/.codex"
+AGY_CONFIG_DIR = "~/.gemini/antigravity-cli"
 MODEL_CHOICES = ("opus", "sonnet", "haiku", "fable", "default")
 EMPTY_LAUNCHER_MESSAGE = "the launcher is empty: set it in config (topics or launchers)"
 DEFAULT_TUI_SIZE = (50, 200)  # (rows, cols) of the TUI terminal; the config key is "COLSxROWS", default 200x50
@@ -215,7 +217,11 @@ def _parse_agent_entry(name: str, value: Any, codex_home: str) -> tuple[str, str
     if backend != BACKEND_CLAUDE and transport != TRANSPORT_PRINT:
         raise LauncherError(f"launcher {name!r}: only a claude launcher can set transport")
     command = _text(name, "command", value.get("command") or "")
-    default_dir = codex_home if backend == BACKEND_CODEX else CLAUDE_CONFIG_DIR
+    default_dir = (
+        codex_home if backend == BACKEND_CODEX
+        else AGY_CONFIG_DIR if backend == BACKEND_AGY
+        else CLAUDE_CONFIG_DIR
+    )
     config_dir = _text(name, "config_dir", value.get("config_dir") or default_dir)
     return backend, command, config_dir, transport
 
