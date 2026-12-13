@@ -61,6 +61,7 @@ class Poller:
         on_online: Callable[[], None] | None = None,
         drain_outbox: Callable[[], None] | None = None,
         on_network_error: Callable[[], None] | None = None,
+        schedule_notice: Callable[[Callable[[], object]], None] | None = None,
     ) -> None:
         self._telegram = telegram
         self._inbox = inbox
@@ -73,6 +74,7 @@ class Poller:
         self._on_online = on_online
         self._drain_outbox = drain_outbox
         self._on_network_error = on_network_error
+        self._schedule_notice = schedule_notice
         self._failures = 0  # consecutive failed getUpdates calls
         self._outage_since = 0.0  # clock.now() of the first failure of the current outage
         self._last_ok_at = 0.0
@@ -152,7 +154,10 @@ class Poller:
         now = self._last_ok_at
         self._logger.log(RECOVERED_LOG.format(seconds=int(now - since)))
         if now - since >= OUTAGE_NOTICE_SECONDS:
-            self._notify_outage(since, now)
+            if self._schedule_notice is not None:
+                self._schedule_notice(lambda s=since, n=now: self._notify_outage(s, n))
+            else:
+                self._notify_outage(since, now)
 
     def _notify_outage(self, since: float, now: float) -> None:
         thread = self._sessions.most_recent_thread()

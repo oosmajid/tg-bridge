@@ -616,6 +616,54 @@ class AstraReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("alice:s3cr3t", cmd)
         self.assertIn("<redacted>", cmd)
 
+    def test_rpc_timeout_and_async_outage_notice(self) -> None:
+        from tg_bridge.daemon.poller import OUTAGE_NOTICE_SECONDS, POLL_RETRY_SECONDS, Poller
+        from tg_bridge.telegram.client import REQUEST_TIMEOUT, RPC_TIMEOUT, TelegramError, _call_timeout
+
+        self.assertEqual(_call_timeout("sendMessage", {}), RPC_TIMEOUT)
+        self.assertEqual(_call_timeout("editMessageText", {}), RPC_TIMEOUT)
+        self.assertEqual(_call_timeout("getUpdates", {"timeout": 50}), REQUEST_TIMEOUT)
+        self.assertEqual(_call_timeout("getUpdates", {"timeout": 60}), 75)
+
+        scheduled: list[object] = []
+        with TempHome() as home:
+            from tests.inbox_support import GROUP_CHAT, THREAD, InboxHarness
+            from tg_bridge.clock import utc_stamp
+            from tg_bridge.store.turns import TurnRepo
+
+            h = InboxHarness(home)
+            try:
+                h.kv.set("group_id", str(GROUP_CHAT["id"]))
+                h.sessions.ensure(THREAD, "side", "claude", "")
+                stamp = utc_stamp(h.clock.now())
+                TurnRepo(h.db).insert(THREAD, started=stamp, ended=stamp, status="ok")
+                polls = OUTAGE_NOTICE_SECONDS // POLL_RETRY_SECONDS
+                answers: list[object] = [TelegramError("getUpdates", None, "down") for _ in range(polls)] + [[]]
+
+                class _Client:
+                    def call(self, method: str, feed: bool = False, **params: object) -> object:
+                        if method != "getUpdates":
+                            return h.tg.call(method, feed=feed, **params)
+                        ans = answers.pop(0) if answers else []
+                        if isinstance(ans, BaseException):
+                            raise ans
+                        return ans
+
+                poller = Poller(
+                    telegram=_Client(), inbox=h.service, kv=h.kv, sessions=h.sessions,
+                    messenger=h.messenger, config=Config({"poll_seconds": 50}, home=home.home),
+                    clock=h.clock, logger=h.logger, schedule_notice=scheduled.append,
+                )
+                for _ in range(polls + 1):
+                    poller.poll_once()
+                # Notice was scheduled asynchronously and has not blocked poll_once
+                self.assertEqual(len(scheduled), 1)
+                self.assertEqual(h.tg.texts(THREAD), [])
+                scheduled[0]()  # type: ignore[operator]
+                self.assertEqual(len(h.tg.texts(THREAD)), 1)
+            finally:
+                h.close()
+
 
 if __name__ == "__main__":
     unittest.main()

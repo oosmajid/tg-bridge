@@ -24,6 +24,7 @@ from tg_bridge.telegram.ratelimit import RateGate
 
 API_BASE = "https://api.telegram.org"
 REQUEST_TIMEOUT = 65  # seconds; long enough for getUpdates long polling
+RPC_TIMEOUT = 15  # seconds; fail fast on stalled proxies for regular Bot API calls
 FLOOD_RETRIES = 5  # HTTP 429 waits before a call gives up and counts as a failure
 ATTEMPTS = 3  # tries for a failure that is neither 400 nor 429
 RETRY_PAUSE = 5.0  # seconds between two tries of a failing call
@@ -85,6 +86,18 @@ def _retry_after(body: dict[str, Any]) -> int | None:
         return None
 
 
+def _call_timeout(method: str, params: dict[str, Any]) -> float:
+    """Long-poll timeout for getUpdates; short RPC timeout for every other Bot API call so a stalled proxy fails fast."""
+    if method != "getUpdates":
+        return RPC_TIMEOUT
+    raw = params.get("timeout")
+    try:
+        poll = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        poll = 0
+    return max(REQUEST_TIMEOUT, poll + 15) if poll > 0 else REQUEST_TIMEOUT
+
+
 class HttpTelegramClient:
     """The real client: urllib over the shared egress proxy, with the send budget and flood-wait gate.
 
@@ -122,11 +135,12 @@ class HttpTelegramClient:
         last: TelegramError | None = None
         failures = 0
         flood_waits = 0
+        timeout = _call_timeout(method, params)
         while True:
             if metered:
                 self._rate.slot(feed)  # a feed edit takes its share like a send
             try:
-                with self._openers.get().open(url, data=data, timeout=REQUEST_TIMEOUT) as response:
+                with self._openers.get().open(url, data=data, timeout=timeout) as response:
                     payload = json.load(response)
                 if not isinstance(payload, dict) or not payload.get("ok"):
                     raise TelegramError(method, None, str(payload)[:DESCRIPTION_LIMIT])

@@ -386,7 +386,8 @@ class App:
                         config=config, clock=clock, logger=logger,
                         on_online=lifecycle.sync_telegram_state,
                         drain_outbox=outbox_drainer.trigger,
-                        on_network_error=openers.reset)
+                        on_network_error=openers.reset,
+                        schedule_notice=out.submit)
         DoctorCommand(
             paths=paths, config=config, sessions=sessions, inbox=inbox_rows, outbox=outbox,
             proxy=openers.resolved_proxy, is_offline=poller.is_offline,
