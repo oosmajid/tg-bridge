@@ -14,17 +14,21 @@ import os
 import secrets
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from tg_bridge.clock import Clock
 from tg_bridge.logging_ import Logger
 from tg_bridge.paths import Paths
-from tg_bridge.telegram.client import API_BASE, TelegramError
+from tg_bridge.telegram.client import API_BASE, BAD_REQUEST, TOO_MANY_REQUESTS, TelegramError
+from tg_bridge.telegram.policy import assert_chat_allowed
 from tg_bridge.telegram.proxy import OpenerCache
+from tg_bridge.telegram.ratelimit import RateGate
 
 UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024  # the Bot API upload cap
 UPLOAD_TIMEOUT = 120  # seconds for one multipart request
+UPLOAD_RETRY_PAUSE = 3.0  # seconds between transient upload retries
 CAPTION_LIMIT = 1024  # characters Telegram keeps of a caption
 DESCRIPTION_LIMIT = 200
 PHOTO_LOG_LIMIT = 150
@@ -104,11 +108,26 @@ class Uploader:
     exists so tests can point the uploader at a local stub server.
     """
 
-    def __init__(self, paths: Paths, openers: OpenerCache, logger: Logger, api_base: str = API_BASE) -> None:
+    def __init__(
+        self,
+        paths: Paths,
+        openers: OpenerCache,
+        logger: Logger,
+        api_base: str = API_BASE,
+        *,
+        rate: RateGate | None = None,
+        clock: Clock | None = None,
+        attempts: int = 1,
+        allowed_chat: Callable[[], str | None] | None = None,
+    ) -> None:
         self._paths = paths
         self._openers = openers
         self._logger = logger
         self._api_base = api_base.rstrip("/")
+        self._rate = rate
+        self._clock = clock
+        self._attempts = max(1, attempts)
+        self._allowed_chat = allowed_chat
 
     def send_doc_bytes(
         self,
@@ -121,8 +140,9 @@ class Uploader:
         method: str = "sendDocument",
         field_name: str = "document",
     ) -> dict[str, Any]:
-        """One multipart upload into a topic. Raises TelegramError when Telegram refuses it, and the urllib errors
-        when the network fails. There is no retry here: callers decide what a failed upload means."""
+        """One multipart upload into a topic. Enforces ChatPolicy before building or sending the request."""
+        cb = getattr(self, "_allowed_chat", None)
+        assert_chat_allowed(chat_id, allowed_chat=cb() if cb is not None else None)
         boundary = "----tgbridge" + secrets.token_hex(8)
         form = [("chat_id", str(chat_id)), ("message_thread_id", str(thread_id))]
         if caption:
@@ -150,20 +170,44 @@ class Uploader:
             self.send_doc_bytes(chat_id, thread_id, data, name, mime, caption, "sendDocument", "document")
 
     def _post(self, method: str, body: bytes, boundary: str) -> dict[str, Any]:
-        url = f"{self._api_base}/bot{self._read_token()}/{method}"
-        request = urllib.request.Request(
-            url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        )
-        try:
-            with self._openers.get().open(request, timeout=UPLOAD_TIMEOUT) as response:
-                payload = _json_object(response.read())
-        except urllib.error.HTTPError as exc:
-            payload = _json_object(exc.read())
-            raise TelegramError(method, exc.code, str(payload.get("description") or "")[:DESCRIPTION_LIMIT]) from None
-        if not payload.get("ok"):
-            raise TelegramError(method, None, str(payload)[:DESCRIPTION_LIMIT])
-        result = payload.get("result")
-        return result if isinstance(result, dict) else {}
+        last_exc: Exception | None = None
+        for attempt in range(self._attempts):
+            if self._rate is not None:
+                self._rate.slot()
+            url = f"{self._api_base}/bot{self._read_token()}/{method}"
+            request = urllib.request.Request(
+                url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+            )
+            try:
+                with self._openers.get().open(request, timeout=UPLOAD_TIMEOUT) as response:
+                    payload = _json_object(response.read())
+                if not payload.get("ok"):
+                    raise TelegramError(method, None, str(payload)[:DESCRIPTION_LIMIT])
+                result = payload.get("result")
+                return result if isinstance(result, dict) else {}
+            except urllib.error.HTTPError as exc:
+                payload = _json_object(exc.read())
+                desc = str(payload.get("description") or "")[:DESCRIPTION_LIMIT]
+                if exc.code == BAD_REQUEST:
+                    raise TelegramError(method, exc.code, desc) from None
+                if exc.code == TOO_MANY_REQUESTS and self._rate is not None and self._clock is not None:
+                    params = payload.get("parameters")
+                    retry_after = params.get("retry_after") if isinstance(params, dict) else None
+                    wait = self._rate.flood_wait(retry_after)
+                    if attempt + 1 < self._attempts:
+                        self._clock.sleep(wait)
+                        continue
+                last_exc = TelegramError(method, exc.code, desc)
+                if attempt + 1 >= self._attempts:
+                    raise last_exc from None
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 >= self._attempts:
+                    raise
+            if self._clock is not None:
+                self._clock.sleep(UPLOAD_RETRY_PAUSE)
+        assert last_exc is not None
+        raise last_exc
 
     def _read_token(self) -> str:
         with open(self._paths.token, encoding="utf-8") as f:

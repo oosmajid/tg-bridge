@@ -99,10 +99,11 @@ class Transcriber(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class MediaOutcome:
-    """What a message's media adds to the session: the text to run, and local image paths for native image input."""
+    """What a message's media adds to the session: the text to run, local image paths, and whether it came from voice."""
 
     text: str
     images: tuple[str, ...] = ()
+    from_voice: bool = False
 
 
 def _short(exc: BaseException, limit: int) -> str:
@@ -283,12 +284,30 @@ class MediaService:
                 return None
             text = (text + "\n" + FILE_NOTE.format(name=_note_name(name), path=saved)).strip()
         media = message.get("voice") or message.get("audio")
+        from_voice = False
         if media:
             heard = self._voice(str(media["file_id"]), chat_id, thread)
             if heard is None:
                 return None
             text = (heard + ((" " + text) if text else "")).strip()
-        return MediaOutcome(text=text.strip(), images=images)
+            from_voice = True
+        return MediaOutcome(text=text.strip(), images=images, from_voice=from_voice)
+
+    def prune_inbox(self, max_age_seconds: float = 7 * 86400) -> int:
+        """Removes downloaded media files older than max_age_seconds from the inbox folder."""
+        if not os.path.isdir(self._paths.inbox):
+            return 0
+        cutoff = self._clock.now() - max_age_seconds
+        removed = 0
+        for name in os.listdir(self._paths.inbox):
+            path = os.path.join(self._paths.inbox, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
     def _photo(self, file_id: str, chat_id: Any, thread: Any) -> str | None:
         try:

@@ -18,8 +18,8 @@ from collections.abc import Callable
 from tg_bridge.clock import Clock
 from tg_bridge.logging_ import Logger
 from tg_bridge.telegram.client import TelegramBadRequest, TelegramClient
-from tg_bridge.telegram.messenger import Messenger
-from tg_bridge.telegram.render import _answer_chunks, md_to_html
+from tg_bridge.telegram.messenger import SEND_CHUNK, Messenger
+from tg_bridge.telegram.render import ANSWER_MAX_MESSAGES, _answer_chunks, render_answer_html
 from tg_bridge.telegram.upload import DocumentSender
 
 DOC_THRESHOLD = 9000  # characters; a longer answer always goes out as a document
@@ -42,9 +42,16 @@ class AnswerSender:
         logger: Logger,
         clock: Clock,
         on_answer: Callable[[int | str, int | str, str], None] | None = None,
+        *,
+        max_chunks: int = ANSWER_MAX_MESSAGES,
+        on_failed: Callable[[int | str, int | str, str], None] | None = None,
+        allow_truncate: bool | None = None,
     ) -> None:
         self._client = client
         self._on_answer = on_answer  # told of every answer once it was sent (driving mode speaks it)
+        self._on_failed = on_failed  # durable outbox hook when delivery fails
+        self._allow_truncate = (on_failed is None) if allow_truncate is None else allow_truncate
+        self._max_chunks = max(1, max_chunks)
         self._documents = documents
         self._messenger = messenger
         self._logger = logger
@@ -56,37 +63,62 @@ class AnswerSender:
         thread_id: int | str,
         text: str,
         doc_threshold: int = DOC_THRESHOLD,
-    ) -> None:
-        """The answer to a topic. Never raises: every failure is logged and the send stops there."""
+        *,
+        remainder_sink: Callable[[str], None] | None = None,
+    ) -> bool:
+        """The answer to a topic. Never raises: returns True when fully delivered, False when failed (queueing or
+        persisting only the undelivered remainder so retries never duplicate earlier chunks)."""
         body = (text or "").strip() or EMPTY_ANSWER
-        chunks = _answer_chunks(body) if len(body) <= doc_threshold else None
+        chunks = _answer_chunks(body, self._max_chunks, rich=True) if len(body) <= doc_threshold else None
+        remainder: str | None = None
         if chunks is None:
-            self._send_document(chat_id, thread_id, body)
+            ok = self._send_document(chat_id, thread_id, body)
+            if not ok:
+                remainder = body
         else:
-            self._send_html(chat_id, thread_id, chunks)
+            failed_idx = self._send_html(chat_id, thread_id, chunks)
+            ok = failed_idx is None
+            if failed_idx is not None:
+                remainder = "\n\n".join(chunks[failed_idx:])
+        if not ok:
+            if remainder:
+                if remainder_sink is not None:
+                    try:
+                        remainder_sink(remainder)
+                    except Exception as exc:
+                        self._logger.log(f"answer remainder persist failed: {str(exc)[:ERROR_TEXT_LIMIT]}")
+                elif self._on_failed is not None:
+                    try:
+                        self._on_failed(chat_id, thread_id, remainder)
+                    except Exception as exc:
+                        self._logger.log(f"answer outbox enqueue failed: {str(exc)[:ERROR_TEXT_LIMIT]}")
+            return False
         if self._on_answer is not None:
             try:
                 self._on_answer(chat_id, thread_id, body)
             except Exception as exc:  # the listener never breaks the answer
                 self._logger.log(f"answer listener: {str(exc)[:ERROR_TEXT_LIMIT]}")
+        return True
 
-    def _send_html(self, chat_id: int | str, thread_id: int | str, chunks: list[str]) -> None:
-        for md in chunks:
+    def _send_html(self, chat_id: int | str, thread_id: int | str, chunks: list[str]) -> int | None:
+        """Returns None on full success, or the 0-based index of the first chunk that failed."""
+        for idx, md in enumerate(chunks):
             try:
                 self._client.call(
                     "sendMessage",
                     chat_id=chat_id,
                     message_thread_id=thread_id,
-                    text=md_to_html(md),
+                    text=render_answer_html(md),
                     parse_mode="HTML",
                 )
             except TelegramBadRequest:
                 self._logger.log("answer HTML refused (400), sending plain text")
                 if not self._send_plain(chat_id, thread_id, md):
-                    return
+                    return idx
             except Exception as exc:
                 self._logger.log(f"answer send failed: {str(exc)[:ERROR_TEXT_LIMIT]}")
-                return
+                return idx
+        return None
 
     def _send_plain(self, chat_id: int | str, thread_id: int | str, md: str) -> bool:
         """One chunk as plain text. False when that send failed too (logged)."""
@@ -97,14 +129,18 @@ class AnswerSender:
             return False
         return True
 
-    def _send_document(self, chat_id: int | str, thread_id: int | str, body: str) -> None:
-        """The whole answer as one .md document. If the upload fails, the answer goes out as plain text."""
+    def _send_document(self, chat_id: int | str, thread_id: int | str, body: str) -> bool:
+        """The whole answer as one .md document. If upload fails and plain text would truncate, return False so the
+        outbox retains the complete document for retry instead of silently losing text."""
         name = datetime.datetime.fromtimestamp(self._clock.now()).strftime(DOCUMENT_NAME)
         caption = body[:CAPTION_CHARS] + ("…" if len(body) > CAPTION_CHARS else "")
         try:
             self._documents.send_doc_bytes(
                 chat_id, thread_id, body.encode("utf-8"), name, DOCUMENT_MIME, caption=caption
             )
+            return True
         except Exception as exc:
             self._logger.log(f"answer document failed: {str(exc)[:ERROR_TEXT_LIMIT]}")
-            self._messenger.send_text(chat_id, thread_id, body)
+            if not self._allow_truncate:
+                return False
+            return self._messenger.send_text(chat_id, thread_id, body)

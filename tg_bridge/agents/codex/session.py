@@ -65,6 +65,7 @@ class CodexSession(ProcessSession, AgentSession):
         self._changes: dict[str, list] = {}      # fileChange item id -> changes, for the approval that follows it
         self._mode = spec.mode                   # overrides from set_mode() apply to the next turn
         self._model = spec.model
+        self._effort = spec.effort
         self._failed = False                     # the handshake or the thread open failed: nothing more is sent
         self._turn_id: str | None = None
         self._closing = False                    # stop() was called: nothing more is sent
@@ -127,6 +128,8 @@ class CodexSession(ProcessSession, AgentSession):
         params: dict[str, Any] = {"threadId": self.session_id, "input": items, **approvals.turn_params(self._mode)}
         if self._model:
             params["model"] = self._model
+        if self._effort:
+            params["effort"] = self._effort
         with self._turn_lock:
             self._turn_done.clear()  # a new turn: its TurnResult is the next one emitted
             self._turn_id = None     # interrupt() must not use the id of the previous turn
@@ -141,7 +144,7 @@ class CodexSession(ProcessSession, AgentSession):
         updated_input and deny_message are not used. An invalid choice or a request that is no longer open is logged
         and dropped."""
         try:
-            result = approvals.result_for(req, decision)
+            result = approvals.result_for(req, decision, answers=answers)
         except ValueError as e:
             self._log(f"answer refused: {e}")
             return
@@ -278,6 +281,7 @@ class CodexSession(ProcessSession, AgentSession):
         req = approvals.request_from_frame(method, params, request_id, changes=changes, cwd=self._spec.cwd)
         if req is None:
             self._peer.error(request_id, approvals.UNSUPPORTED_ERROR_CODE, approvals.UNSUPPORTED_MESSAGE)
+            self._publish([StatusEvent(kind="warning", detail=f"unsupported server request: {method}")])
             return
         self._publish([req])
 

@@ -18,6 +18,7 @@ and the daemon's shutdown runs. The Poller is used by the poll thread only, so i
 
 import datetime
 import zoneinfo
+from collections.abc import Callable
 from typing import Any
 
 from tg_bridge.clock import Clock
@@ -57,6 +58,9 @@ class Poller:
         config: Config,
         clock: Clock,
         logger: Logger,
+        on_online: Callable[[], None] | None = None,
+        drain_outbox: Callable[[], None] | None = None,
+        on_network_error: Callable[[], None] | None = None,
     ) -> None:
         self._telegram = telegram
         self._inbox = inbox
@@ -66,8 +70,20 @@ class Poller:
         self._config = config
         self._clock = clock
         self._logger = logger
+        self._on_online = on_online
+        self._drain_outbox = drain_outbox
+        self._on_network_error = on_network_error
         self._failures = 0  # consecutive failed getUpdates calls
         self._outage_since = 0.0  # clock.now() of the first failure of the current outage
+        self._last_ok_at = 0.0
+
+    def is_offline(self) -> bool:
+        """True while Telegram polling is currently failing."""
+        return self._failures > 0
+
+    @property
+    def last_ok_at(self) -> float:
+        return self._last_ok_at
 
     def run(self) -> None:
         """The loop of the daemon. It only ends through an exception that is not an Exception (a stop signal)."""
@@ -75,15 +91,25 @@ class Poller:
             self.poll_once()
 
     def poll_once(self) -> None:
-        """One pass: spool, getUpdates, ingest and process. A failing pass is logged and retried after a pause."""
+        """One pass: spool, getUpdates, online identity/menu sync, ingest & process, then non-blocking outbox hook."""
         try:
             self._inbox.drain_spool()
             updates = self._get_updates()
             if updates is None:
                 return
+            if self._on_online is not None:
+                try:
+                    self._on_online()
+                except Exception as exc:
+                    self._logger.log(f"online hook: {exc}")
             for update in updates:
                 if self._inbox.ingest_update(update):  # stored and acknowledged before any work starts
                     self._inbox.process_update(update)
+            if self._drain_outbox is not None:
+                try:
+                    self._drain_outbox()
+                except Exception as exc:
+                    self._logger.log(f"outbox hook: {exc}")
         except Exception as exc:
             self._logger.log(f"poll loop: {exc}")
             self._clock.sleep(POLL_RETRY_SECONDS)
@@ -110,17 +136,20 @@ class Poller:
         if self._failures == 0:
             self._outage_since = self._clock.now()
         self._failures += 1
+        if self._failures >= 2 and self._on_network_error is not None:
+            self._on_network_error()
         if self._failures == OUTAGE_LOG_AFTER:
             self._logger.log(OUTAGE_LOG)
 
     def _poll_ok(self) -> None:
+        self._last_ok_at = self._clock.now()
         failures, since = self._failures, self._outage_since
         if failures == 0:
             return
         self._failures = 0
         if failures < OUTAGE_LOG_AFTER:
             return
-        now = self._clock.now()
+        now = self._last_ok_at
         self._logger.log(RECOVERED_LOG.format(seconds=int(now - since)))
         if now - since >= OUTAGE_NOTICE_SECONDS:
             self._notify_outage(since, now)

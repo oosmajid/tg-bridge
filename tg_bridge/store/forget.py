@@ -6,16 +6,19 @@ of its topic name. Kept on purpose: turns (the cost history) and cwd_paths (keye
 other topic's rows. forget_topic runs under Database.tx(), so either all of it is removed or none of it is.
 """
 
+from tg_bridge.store.artifacts import ArtifactRepo
 from tg_bridge.store.asks import AskRepo
 from tg_bridge.store.db import Database
 from tg_bridge.store.inbox import InboxRepo
 from tg_bridge.store.kv import KvRepo
+from tg_bridge.store.outbox import OutboxRepo
 from tg_bridge.store.rules import RuleRepo
 from tg_bridge.store.sessions import HistoryRepo, SessionRepo
 
 # kv keys written as '<prefix><thread id>' by core: thread (topic name), slash (CLI commands), linger (kept session),
 # handoff (pending digest), active (turn in progress), cwd_pending (folder tapped before the row existed)
 THREAD_KV_PREFIXES = ("thread:", "slash:", "linger:", "handoff:", "active:", "cwd_pending:")
+THREAD_KV_GROUP_PREFIXES = ("lmodel:",)
 PANE_KV_PREFIX = "pane:"  # keyed by the topic name, not by the thread id
 
 
@@ -23,7 +26,8 @@ class TopicForget:
     """Forgets one topic: every table and kv key that belongs to its thread id."""
 
     def __init__(self, *, db: Database, sessions: SessionRepo, history: HistoryRepo, rules: RuleRepo, asks: AskRepo,
-                 inbox: InboxRepo, kv: KvRepo) -> None:
+                 inbox: InboxRepo, kv: KvRepo, outbox: OutboxRepo | None = None,
+                 artifacts: ArtifactRepo | None = None) -> None:
         self._db = db
         self._sessions = sessions
         self._history = history
@@ -31,6 +35,8 @@ class TopicForget:
         self._asks = asks
         self._inbox = inbox
         self._kv = kv
+        self._outbox = outbox
+        self._artifacts = artifacts
 
     def forget_topic(self, thread_id: int) -> None:
         """Removes everything the topic left behind, in one transaction. A failure rolls all of it back."""
@@ -40,8 +46,15 @@ class TopicForget:
                 self._kv.delete(f"{PANE_KV_PREFIX}{record.name}")
             for prefix in THREAD_KV_PREFIXES:
                 self._kv.delete(f"{prefix}{thread_id}")
+            for group_prefix in THREAD_KV_GROUP_PREFIXES:
+                for key, _ in self._kv.items_with_prefix(f"{group_prefix}{thread_id}:"):
+                    self._kv.delete(key)
             self._sessions.delete_thread(thread_id)
             self._history.delete_thread(thread_id)
             self._rules.delete_all(thread_id)
             self._asks.delete_thread(thread_id)
             self._inbox.delete_thread(thread_id)
+            if self._outbox is not None:
+                self._outbox.delete_thread(thread_id)
+            if self._artifacts is not None:
+                self._artifacts.delete_thread(thread_id)

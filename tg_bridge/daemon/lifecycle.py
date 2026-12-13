@@ -41,7 +41,9 @@ from tg_bridge.core.live import LiveRegistry
 from tg_bridge.core.permissions import PermissionService
 from tg_bridge.core.turn_runner import ACTIVE_PREFIX
 from tg_bridge.logging_ import Logger
+from tg_bridge.store.inbox import InboxRepo
 from tg_bridge.store.kv import KvRepo
+from tg_bridge.store.outbox import OutboxRepo
 from tg_bridge.telegram.client import TelegramClient
 from tg_bridge.telegram.messenger import Messenger
 
@@ -61,6 +63,7 @@ SIGNAL_EXIT_CODE = 0
 STOP_LOG = "daemon stop (signal {signum})"
 COMMANDS_FAILED_LOG = "setMyCommands failed: {error}"
 SHUTDOWN_FAILED_LOG = "shutdown: {error}"
+BOT_USERNAME_KEY = "bot_username"
 
 
 @runtime_checkable
@@ -123,6 +126,8 @@ class Lifecycle:
         commands: CommandRegistry,
         clock: Clock,
         logger: Logger,
+        inbox: InboxRepo | None = None,
+        outbox: OutboxRepo | None = None,
     ) -> None:
         self._live = live
         self._permissions = permissions
@@ -132,16 +137,52 @@ class Lifecycle:
         self._commands = commands
         self._clock = clock
         self._logger = logger
+        self._inbox = inbox
+        self._outbox = outbox
+        self._commands_synced = False
+        self._identity_synced = False
+
+    @property
+    def commands_synced(self) -> bool:
+        return self._commands_synced
+
+    def sync_telegram_state(self) -> None:
+        """Retries command menu registration and bot username lookup once Telegram is reachable."""
+        if not self._commands_synced:
+            self.register_commands()
+        if not self._identity_synced:
+            self.sync_bot_identity()
+
+    def sync_bot_identity(self) -> bool:
+        """Fetches the bot's own username via getMe so CommandRegistry ignores commands addressed to other bots."""
+        try:
+            me = self._telegram.call("getMe")
+        except Exception as exc:
+            self._logger.log(f"getMe failed: {str(exc)[:ERROR_TEXT_LIMIT]}")
+            return False
+        if isinstance(me, dict) and me.get("username"):
+            username = str(me["username"])
+            self._commands.set_bot_username(username)
+            self._kv.set(BOT_USERNAME_KEY, username)
+        self._identity_synced = True
+        return True
 
     def recover(self) -> Recovery:
-        """Start-up, before the replay: restart notices for the turns that were running, then the asks left pending."""
+        """Start-up, before the replay: reclaim orphan claimed inbox rows, send (or queue in outbox) restart notices,
+        then void pending asks."""
         markers = notices = lingers = 0
         notified: set[int] = set()
-        for key, value in self._kv.items_with_prefix(ACTIVE_PREFIX):
+        active_items = list(self._kv.items_with_prefix(ACTIVE_PREFIX))
+        active_threads = {t for key, _ in active_items if (t := _thread_of(key, ACTIVE_PREFIX)) is not None}
+        if self._inbox is not None:
+            reclaimed = self._inbox.reclaim_orphans(active_threads)
+            if reclaimed:
+                self._logger.log(f"recover: reclaimed {reclaimed} interrupted queued message(s)")
+        for key, value in active_items:
             thread = _thread_of(key, ACTIVE_PREFIX)
             chat = _marker_info(value).get("chat_id")
             if thread is not None and chat is not None:
-                self._messenger.send_text(chat, thread, RESTART_NOTICE)
+                self._deliver_notice(chat, thread, RESTART_NOTICE)
                 notified.add(thread)
                 notices += 1
             self._kv.delete(key)
@@ -150,13 +191,17 @@ class Lifecycle:
             thread = _thread_of(key, LINGER_PREFIX)
             chat = _marker_info(value).get("chat_id")
             if thread is not None and chat is not None and thread not in notified:
-                self._messenger.send_text(chat, thread, LINGER_RESTART_NOTICE)
+                self._deliver_notice(chat, thread, LINGER_RESTART_NOTICE)
                 notified.add(thread)
                 notices += 1
             self._kv.delete(key)
             lingers += 1
         asks = self._permissions.recover_cards()
         return Recovery(markers=markers, notices=notices, asks=asks, lingers=lingers)
+
+    def _deliver_notice(self, chat_id: int | str, thread_id: int, text: str) -> None:
+        if not self._messenger.send_text(chat_id, thread_id, text) and self._outbox is not None:
+            self._outbox.enqueue(chat_id, thread_id, "text", {"text": text})
 
     def shutdown_sessions(self, budget: float = SHUTDOWN_BUDGET_SECONDS, grace: float = SHUTDOWN_GRACE_SECONDS) -> int:
         """Stops every live session in parallel within budget seconds, then SIGKILLs any group still alive.
@@ -182,6 +227,7 @@ class Lifecycle:
         except Exception as exc:
             self._logger.log(COMMANDS_FAILED_LOG.format(error=str(exc)[:ERROR_TEXT_LIMIT]))
             return False
+        self._commands_synced = True
         return True
 
     def _stop_one(self, session: AgentSession, grace: float) -> None:

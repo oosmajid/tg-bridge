@@ -26,7 +26,7 @@ from typing import Any, Protocol
 from tg_bridge.agents.registry import BackendRegistry
 from tg_bridge.bot.commands.base import CommandDeps, CommandRegistry
 from tg_bridge.bot.keep_guard import WHAT_MODE, KeepGuard, applies
-from tg_bridge.config import BACKEND_CLAUDE, Config
+from tg_bridge.config import BACKEND_CLAUDE, Config, LauncherError
 from tg_bridge.core.cwd import CwdService
 from tg_bridge.core.dispatcher import Dispatcher
 from tg_bridge.core.live import LiveRegistry
@@ -210,12 +210,14 @@ class MessageHandler:
         released here unless the message was queued (then its dispatcher owns both)."""
         thread = message.get("message_thread_id")
         try:
-            outcome: MediaOutcome | None = self._media.fetch(message, text, self._native_images(thread))
+            outcome: MediaOutcome | None = self._media.fetch(message, text, self._native_images(thread, message))
         except Exception as exc:  # the media layer reports its own failures; anything else must not leave a place held
             self._logger.log(f"media for thread {thread} failed: {str(exc)[:200]}")
             outcome = None
         if outcome is not None:
-            if self.continue_message(message, outcome.text, update_id, reserved, outcome.images) is Disposition.DEFERRED:
+            if self.continue_message(
+                message, outcome.text, update_id, reserved, outcome.images, from_voice=outcome.from_voice
+            ) is Disposition.DEFERRED:
                 return
         self._dispatcher.unreserve(thread, reserved)
         if update_id is not None:
@@ -224,10 +226,13 @@ class MessageHandler:
     # --- the message after the guards
 
     def continue_message(self, message: Mapping[str, Any], text: str, update_id: int | None = None,
-                         reserved: str | None = None, images: tuple[str, ...] = ()) -> Disposition:
+                         reserved: str | None = None, images: tuple[str, ...] = (),
+                         *, from_voice: bool = False) -> Disposition:
         """Everything after the media step. reserved is the queue place of a media message, if it has one."""
         chat_id = (message.get("chat") or {}).get("id")
         thread = message.get("message_thread_id")
+        if not from_voice and self._commands.is_foreign_command(text):
+            return Disposition.DONE
         if self._permissions.record_text(thread, text):  # the text answers an 'Other' question of a card
             return Disposition.DONE
         sender = sender_name(message.get("from") or {})
@@ -243,10 +248,12 @@ class MessageHandler:
         if pane is not None:
             self._type_into_pane(chat_id, thread, row.name, pane, text)
             return Disposition.DONE
-        if self._auto_mode(chat_id, thread, text):
-            return Disposition.DONE
-        if self._commands.dispatch(self._deps, chat_id, thread, row.name, text):  # commands run now, never queued
-            return Disposition.DONE
+        if not from_voice:
+            if self._auto_mode(chat_id, thread, text):
+                return Disposition.DONE
+            if self._commands.dispatch(self._deps, chat_id, thread, row.name, text):  # commands run now, never queued
+                return Disposition.DONE
+        text = self._with_reply_context(message, text)
         return self._enqueue(chat_id, thread, row.name, sender, update_id, text, reserved, images)
 
     def _drop_removing(self, thread: int, update_id: int | None) -> None:
@@ -267,8 +274,15 @@ class MessageHandler:
             self._spawn(chat_id, thread, target.name, target.spawn_command, target.spawn_name, sender, text)
             return None
         if target.kind in (TopicKind.CONFIGURED, TopicKind.DEFAULT):
-            self._sessions.ensure(thread, target.name, target.config.get("launcher", UNPAIRED_LAUNCHER),
-                                  target.config.get("cwd", self._config.home), self._config.default_mode())
+            launcher_cmd = str(target.config.get("launcher") or UNPAIRED_LAUNCHER)
+            backend = BACKEND_CLAUDE
+            try:
+                backend = self._config.resolve_launcher("", launcher_cmd, "").backend
+            except LauncherError:
+                pass
+            self._sessions.ensure(thread, target.name, launcher_cmd,
+                                  target.config.get("cwd", self._config.home), self._config.default_mode(),
+                                  backend=backend)
             self._cwd.apply_pending(thread)  # the folder kept by the first-message folder card
         return self._sessions.get(thread)
 
@@ -359,13 +373,40 @@ class MessageHandler:
 
     # --- helpers
 
-    def _native_images(self, thread: int) -> bool:
+    def _native_images(self, thread: int, message: Mapping[str, Any] | None = None) -> bool:
         """Whether the topic's turns take a photo as an image (the backend of its resolved launcher, the one TurnRunner
-        uses). A topic with no row yet is a Claude topic, as it will be created."""
+        uses). A topic with no row yet resolves via TopicResolver so the first photo respects configured backends."""
         row = self._sessions.get(thread)
-        if row is None:
-            return self._backends.get(BACKEND_CLAUDE).capabilities.images
-        return topic_capabilities(self._config, self._backends, row, row.name).images
+        if row is not None:
+            return topic_capabilities(self._config, self._backends, row, row.name).images
+        configured = ""
+        if message is not None:
+            target = self._topics.resolve(thread, message.get("reply_to_message"))
+            if target.kind in (TopicKind.CONFIGURED, TopicKind.DEFAULT):
+                configured = str(target.config.get("launcher") or "")
+        if not configured:
+            topic_name = self._topics.queued_session_name(thread) or ""
+            configured = str(self._config.topic(topic_name).get("launcher") or "")
+        if configured:
+            try:
+                spec = self._config.resolve_launcher("", configured, "")
+                return self._backends.for_launcher(spec).capabilities_for(spec).images
+            except Exception:
+                pass
+        return self._backends.get(BACKEND_CLAUDE).capabilities.images
+
+    @staticmethod
+    def _with_reply_context(message: Mapping[str, Any], text: str) -> str:
+        """Prepends quoted reply text when the user explicitly replied to an earlier message in the topic."""
+        reply = message.get("reply_to_message")
+        if not isinstance(reply, Mapping) or reply.get("forum_topic_created"):
+            return text
+        quoted = (reply.get("text") or reply.get("caption") or "").strip()
+        if not quoted:
+            return text
+        who = sender_name(reply.get("from") or {}) or "message"
+        snippet = quoted[:1200] + ("…" if len(quoted) > 1200 else "")
+        return f"[Replying to {who}: {snippet}]\n\n{text}" if text else f"[Replying to {who}: {snippet}]"
 
     def _say(self, chat_id: Any, thread: int, text: str) -> None:
         """A plain reply to the topic, through the ordered out-worker."""

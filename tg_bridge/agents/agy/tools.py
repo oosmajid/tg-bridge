@@ -5,16 +5,35 @@ the Claude and Codex experience.
 """
 
 import os
+import re
 import urllib.parse
 from types import MappingProxyType
 from typing import Any
 
 BASH_COMMAND_CUT = 60
+_SECRET_PATTERNS = (
+    (re.compile(r"(https?://)[^@\s/]+@"), r"\1<redacted>@"),
+    (re.compile(r"(?i)((?:proxy-)?authorization:\s*(?:bearer|basic)\s+|bearer\s+)\S+"), r"\1<redacted>"),
+    (re.compile(r"(?i)((?:x-api-key|api-key|cookie):\s*)\S+"), r"\1<redacted>"),
+    (re.compile(r"(?i)((?:^|\s)(?:-u|-U|--user|--proxy-user)(?:\s+|=))(?:'[^']*'|\"[^\"]*\"|\S+)"), r"\1<redacted>"),
+    (re.compile(r"(?i)(--?(?:api[-_]?key|token|secret|password|passwd)[=\s]+)(?:'[^']*'|\"[^\"]*\"|\S+)"), r"\1<redacted>"),
+    (re.compile(r"(?i)(\b(?:api_key|token|secret|password|passwd)\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\S+)"), r"\1<redacted>"),
+)
+
+
+def _redact_cmd(text: str) -> str:
+    out = text
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 FILE_TOOL_LABELS = MappingProxyType({
     "view_file": "Read",
+    "read_file": "Read",
     "write_to_file": "Write",
+    "write_file": "Write",
     "replace_file_content": "Edit",
     "multi_replace_file_content": "Edit",
+    "edit_file": "Edit",
     "sed_file": "Edit",
     "notebook_edit": "NotebookEdit",
 })
@@ -48,7 +67,7 @@ def tool_label(name: str, inp: Any, cwd: str | None) -> str:
     params = inp if isinstance(inp, dict) else {}
     if name == "run_command":
         cmd = _first_str(params, "CommandLine", "command")
-        return f"$ {_collapse(cmd)}" if cmd else "run_command"
+        return f"$ {_collapse(_redact_cmd(cmd))}" if cmd else "run_command"
     if name in FILE_TOOL_LABELS:
         verb = FILE_TOOL_LABELS[name]
         path = rel_path(_first_str(params, *PATH_KEYS), cwd)
@@ -71,7 +90,8 @@ def tool_label(name: str, inp: Any, cwd: str | None) -> str:
         return f"WebSearch {_collapse(query, 50)}" if query else "WebSearch"
     if name in ("read_url_content", "open_browser_url", "read_browser_page"):
         url = _first_str(params, "Url", "url")
-        host = urllib.parse.urlparse(url).netloc or _collapse(url, 50)
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or _collapse(_redact_cmd(url), 50)
         return f"WebFetch {host}" if host else name
     if name == "call_mcp_tool":
         srv = _first_str(params, "ServerName", "server")
@@ -80,4 +100,14 @@ def tool_label(name: str, inp: Any, cwd: str | None) -> str:
     if name == "invoke_subagent":
         role = _first_str(params, "Role", "TypeName")
         return f"Agent {_collapse(role, 50)}" if role else "Agent"
+    if name == "run_workflow":
+        desc = _first_str(params, "Description", "ScriptPath")
+        return f"Workflow {_collapse(desc, 50)}" if desc else "Workflow"
+    if name == "swarm":
+        action = _first_str(params, "action")
+        target = _first_str(params, "name", "title")
+        detail = f"{action} {target}".strip()
+        return f"Swarm {_collapse(detail, 50)}" if detail else "Swarm"
+    if name == "ask_question":
+        return "AskUser"
     return name

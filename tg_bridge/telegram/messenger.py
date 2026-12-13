@@ -28,30 +28,38 @@ RENAME_INTERVAL_SECONDS = 15.0  # a topic is renamed at most once per this many 
 ERROR_TEXT_LIMIT = 150
 
 
-def chunk_text(text: str) -> list[str]:
-    """The text as sendMessage-sized pieces: stripped, '(empty)' when blank, at most SEND_MAX_CHUNKS plus a note."""
+def chunk_text(text: str, max_chunks: int = SEND_MAX_CHUNKS) -> list[str]:
+    """The text as sendMessage-sized pieces: stripped, '(empty)' when blank, at most max_chunks plus a note."""
     rest = text.strip() or EMPTY_TEXT
     chunks = [rest[i : i + SEND_CHUNK] for i in range(0, len(rest), SEND_CHUNK)]
-    if len(chunks) > SEND_MAX_CHUNKS:
-        chunks = chunks[:SEND_MAX_CHUNKS] + [TRUNCATED_NOTE]
+    limit = max(1, max_chunks)
+    if len(chunks) > limit:
+        chunks = chunks[:limit] + [TRUNCATED_NOTE]
     return chunks
 
 
 class Messenger:
-    """Telegram send helpers for one bot. Every collaborator is injected; the rename throttle is per instance."""
+    """Telegram send helpers for one bot. Every collaborator is injected; rename throttles are per topic."""
 
-    def __init__(self, client: TelegramClient, logger: Logger, clock: Clock) -> None:
+    def __init__(
+        self,
+        client: TelegramClient,
+        logger: Logger,
+        clock: Clock,
+        *,
+        max_chunks: int = SEND_MAX_CHUNKS,
+    ) -> None:
         self._client = client
         self._logger = logger
         self._clock = clock
+        self._max_chunks = max(1, max_chunks)
         self._rename_lock = threading.Lock()
-        self._renamed_at: float | None = None  # clock.monotonic() of the last rename attempt; None before the first
-        self._renamed_name = ""
+        self._renames: dict[int | str, tuple[float, str]] = {}
 
     def send_text(self, chat_id: int | str, thread_id: int | str, text: str) -> bool:
         """Plain text to a topic, in chunks. A failed chunk is logged and the remaining chunks are not sent. True when
         every chunk was sent."""
-        for chunk in chunk_text(text):
+        for chunk in chunk_text(text, self._max_chunks):
             try:
                 self._client.call("sendMessage", chat_id=chat_id, message_thread_id=thread_id, text=chunk)
             except Exception as exc:
@@ -106,16 +114,18 @@ class Messenger:
         self._client.call("deleteMessage", chat_id=chat_id, message_id=message_id)
 
     def rename_topic(self, chat_id: int | str, thread_id: int | str, name: str, force: bool = False) -> None:
-        """Rename a forum topic. Unless forced, the same name is never sent twice and topics are renamed at most once
-        per RENAME_INTERVAL_SECONDS. Failures are logged, never raised."""
+        """Rename a forum topic. Unless forced, the same name is never sent twice to the same topic and each topic is
+        renamed at most once per RENAME_INTERVAL_SECONDS. Failures are logged, never raised."""
         now = self._clock.monotonic()
         with self._rename_lock:
-            if not force:
-                if name == self._renamed_name:
+            prev = self._renames.get(thread_id)
+            if not force and prev is not None:
+                prev_at, prev_name = prev
+                if name == prev_name:
                     return
-                if self._renamed_at is not None and now - self._renamed_at < RENAME_INTERVAL_SECONDS:
+                if now - prev_at < RENAME_INTERVAL_SECONDS:
                     return
-            self._renamed_at, self._renamed_name = now, name
+            self._renames[thread_id] = (now, name)
         try:
             self._client.call(
                 "editForumTopic", chat_id=chat_id, message_thread_id=thread_id, name=name[:TOPIC_NAME_LIMIT]

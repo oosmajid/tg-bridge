@@ -18,6 +18,7 @@ from tg_bridge.agents.events import HandoffEntry
 from tg_bridge.agents.registry import BackendRegistry
 from tg_bridge.config import LauncherSpec
 from tg_bridge.logging_ import Logger
+from tg_bridge.store.artifacts import ArtifactRepo
 from tg_bridge.store.kv import KvRepo
 
 DIGEST_CAP = 12000
@@ -99,25 +100,42 @@ class HandoffService:
     session's entries before taking it.
     """
 
-    def __init__(self, kv: KvRepo, registry: BackendRegistry, logger: Logger) -> None:
+    def __init__(self, kv: KvRepo, registry: BackendRegistry, logger: Logger,
+                 artifacts: ArtifactRepo | None = None) -> None:
         self._kv = kv
         self._registry = registry
         self._logger = logger
+        self._artifacts = artifacts
         self._lock = threading.Lock()
+
+    def _artifact_entries(self, thread: int, from_backend: str, session_id: str) -> list[HandoffEntry]:
+        if self._artifacts is None:
+            return []
+        entries: list[HandoffEntry] = []
+        for rec in reversed(self._artifacts.session_exchanges(thread, from_backend, session_id, limit=8)):
+            prompt = str(rec.payload.get("prompt") or "").strip()
+            answer = str(rec.payload.get("answer") or "").strip()
+            files = rec.payload.get("files") or []
+            if prompt:
+                entries.append(HandoffEntry(role="user", text=prompt))
+            if files:
+                entries.append(HandoffEntry(role="tool", text="changed files: " + ", ".join(str(f) for f in files)))
+            if answer:
+                entries.append(HandoffEntry(role="assistant", text=answer))
+        return entries
 
     def prepare(self, thread: int, from_backend: str, from_spec: LauncherSpec,
                 session_id: str | None, cwd: str) -> bool:
         """Reads the old session of a topic, stores its digest in kv and returns True; False when nothing is carried.
 
-        from_backend is the registry name of the old session's backend. An empty result also deletes any digest that an
-        earlier handoff left for this topic, so a stale one can never reach a later session. With no session id there is
-        nothing to read, so a pending digest is kept as it is and True is returned when one exists.
+        Falls back to ArtifactRepo filtered strictly by (thread, from_backend, session_id) when the backend has no
+        native transcript reader (such as Agy).
         """
         if not session_id:
-            # nothing to read: a digest left by an earlier switch still describes the conversation (a quick
-            # Claude -> Codex -> Claude toggle before any message), so it stays pending for the next fresh session
             return self.peek(thread) is not None
-        entries = self._registry.get(from_backend).handoff_entries(session_id, cwd, from_spec)
+        entries = list(self._registry.get(from_backend).handoff_entries(session_id, cwd, from_spec))
+        if not entries:
+            entries = self._artifact_entries(thread, from_backend, session_id)
         digest = build_digest(entries)
         key = handoff_key(thread)
         if not digest:

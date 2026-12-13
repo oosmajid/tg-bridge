@@ -140,9 +140,42 @@ def _v2_backend(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN backend TEXT DEFAULT '{BACKEND_DEFAULT}'")
 
 
+OUTBOX_AND_ARTIFACTS_SCRIPT = """
+CREATE TABLE IF NOT EXISTS outbox(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  thread_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  attempts INTEGER DEFAULT 0,
+  next_try REAL DEFAULT 0,
+  status TEXT DEFAULT 'pending',
+  last_error TEXT DEFAULT '',
+  created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turn_artifacts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id INTEGER NOT NULL,
+  turn_id INTEGER,
+  kind TEXT NOT NULL,
+  summary TEXT DEFAULT '',
+  payload TEXT NOT NULL,
+  created TEXT NOT NULL
+);
+"""
+
+
+def _v3_v2_overhaul(conn: sqlite3.Connection) -> None:
+    """Additive schema for v2 overhaul: durable outbox, turn_artifacts, and per-topic reasoning effort."""
+    run_script(conn, OUTBOX_AND_ARTIFACTS_SCRIPT)
+    if "effort" not in columns(conn, "sessions"):
+        conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT DEFAULT ''")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "base schema (live file _migrate)", _v1_base),
     Migration(2, "backend columns", _v2_backend),
+    Migration(3, "outbox, turn artifacts and effort", _v3_v2_overhaul),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

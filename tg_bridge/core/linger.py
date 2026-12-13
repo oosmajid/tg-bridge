@@ -112,7 +112,7 @@ class LingerService:
         now = self._clock.monotonic()
         plan = replace(o.plan, text="")
         key = TopicKey(launcher_name=plan.launcher.name, launcher_command=plan.launcher.command, cwd=plan.cwd,
-                       mode=plan.mode, model=plan.model)
+                       mode=plan.mode, model=plan.model, effort=plan.effort)
         pending = o.router.pending
         with self._lock:
             self._holds_offered += 1

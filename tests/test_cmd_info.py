@@ -200,7 +200,7 @@ class StatusTests(InfoCase):
         text = self.last()
         self.assertIn("backend: codex", text)
         self.assertIn(f"session: {UUID}", text)
-        self.assertNotIn("in a terminal", text, "the Codex backend has no resume hint in this step")
+        self.assertIn(f"codex resume {UUID}", text)
 
 
 class TerminalStatusTests(InfoCase):

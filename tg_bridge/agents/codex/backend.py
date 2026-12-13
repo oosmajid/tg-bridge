@@ -9,6 +9,8 @@ rule_for() (the Always text), so saved rules use the same grammar as Claude's. O
 history stay with Claude (the base-class defaults), as the design says.
 """
 
+import shlex
+
 from tg_bridge.agents.base import AgentBackend, AgentSession, Capabilities, EventSink, ModeChoice, SessionSpec
 from tg_bridge.agents.codex.handoff import find_rollout, read_entries
 from tg_bridge.agents.codex.rules import CodexRuleMapper
@@ -21,10 +23,17 @@ from tg_bridge.logging_ import Logger
 CODEX_CAPABILITIES = Capabilities(
     live_mode=False,           # a mode change applies from the next message, not inside the running turn
     live_model=False,          # likewise for the model
-    questions=False,           # no AskUserQuestion-like cards (answered with -32601)
+    questions=True,            # item/tool/requestUserInput becomes option cards
     cost_usd=False,            # tokens only; the footer shows '—' for the cost
     images=True,               # Telegram photos go to turn/start as localImage input
     preassigned_id=False,      # the thread id is learned from thread/start
+)
+CODEX_DEFAULT_MODELS = (
+    "gpt-6.3-astra",
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "default",
 )
 # Labels match the Claude picker, in the same order. Codex applies every mode from the next message.
 CODEX_MODE_NOTE = "applies from your next message"
@@ -51,14 +60,15 @@ class CodexBackend(AgentBackend):
         return CODEX_MODES
 
     def models(self, cfg: Config) -> tuple[str, ...]:
-        """No built-in Codex model list, so this returns (). The /model picker uses the 'models' that the topic's
-        agent launcher lists (Config.launcher_models, through core.topic_backend.topic_models), so this fallback is
-        only reached for a launcher with no list.
-        """
-        return ()
+        """Built-in Codex model fallback when agent_launchers.<name>.models is not configured."""
+        return CODEX_DEFAULT_MODELS
 
     def open_session(self, spec: SessionSpec, sink: EventSink) -> AgentSession:
         return CodexSession(spec, sink, logger=self._logger, clock=self._clock)
+
+    def resume_hint(self, session_id: str, cwd: str) -> str:
+        cmd = f"codex resume {shlex.quote(session_id)}"
+        return f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
 
     def handoff_entries(self, session_id: str, cwd: str, spec: LauncherSpec) -> tuple[HandoffEntry, ...]:
         """The conversation of a finished Codex thread, read from its rollout under the launcher's Codex home.

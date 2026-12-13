@@ -32,6 +32,7 @@ from tg_bridge.store.inbox import InboxRepo
 from tg_bridge.store.kv import KvRepo
 from tg_bridge.store.sessions import SessionRepo
 from tg_bridge.telegram.messenger import Messenger
+from tg_bridge.telegram.policy import is_chat_allowed
 
 CALLBACK_REPLAY_SECONDS = 600  # a callback tap older than this at start-up is stale and is not run
 OFFSET_KEY = "offset"  # kv key: the last update_id stored (the poller asks Telegram for the next one)
@@ -133,20 +134,26 @@ class InboxService:
         Each handler has its own try/except. A message that was deferred keeps its row pending.
         """
         update_id = int(update["update_id"])
-        allowed_chat = os.environ.get("TG_ALLOWED_CHAT_ID")
         source = update.get("message") or update.get("channel_post") or (update.get("callback_query") or {}).get("message") or {}
-        if allowed_chat and str((source.get("chat") or {}).get("id")) != allowed_chat:
+        source_chat = source.get("chat") or {}
+        chat_id = source_chat.get("id")
+        if not is_chat_allowed(chat_id):
             self.inbox_done(update_id)
             return
         query = update.get("callback_query")
         message = update.get("message") or update.get("channel_post")
         if query:
             self._logger.log(f"callback data={str(query.get('data') or '')[:DATA_LOG_LIMIT]}")
-        deferred = False
         if message:
             # learned before the handler's allowlist check (inbound.handle), so the sender is checked here as a read only
             sender = (message.get("from") or {}).get("id")
             self._learn_chat(message, allowed=sender is not None and sender in self._allowed_user_ids())
+        kept_group = self._kv.get(GROUP_KEY)
+        if kept_group and chat_id is not None and str(chat_id) != kept_group:
+            self.inbox_done(update_id)
+            return
+        deferred = False
+        if message:
             try:
                 deferred = self._messages.handle(message, update_id=update_id) is Disposition.DEFERRED
             except Exception as exc:
@@ -196,8 +203,10 @@ class InboxService:
                 if thread is None or not group:
                     self._logger.log(f"spool {name}: unknown topic {topic!r} — left in place")
                     continue
-                self._messenger.send_text(int(group), thread, item.get("text", ""))
-                os.remove(path)
+                if self._messenger.send_text(int(group), thread, item.get("text", "")):
+                    os.remove(path)
+                else:
+                    self._logger.log(f"spool {name}: delivery failed — left in place for retry")
             except Exception as exc:
                 self._logger.log(f"spool {name}: {str(exc)[:ERROR_TEXT_LIMIT]}")
 

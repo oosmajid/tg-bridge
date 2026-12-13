@@ -26,7 +26,11 @@ from tg_bridge.bot.callbacks.picker_taps import PickerTaps
 from tg_bridge.bot.callbacks.router import CallbackRouter
 from tg_bridge.bot.callbacks.terminal_taps import TerminalTaps
 from tg_bridge.bot.commands.base import CommandDeps, CommandRegistry
+from tg_bridge.bot.commands.board import BoardCommand
+from tg_bridge.bot.commands.diff import DiffFilesCommands
+from tg_bridge.bot.commands.doctor import DoctorCommand
 from tg_bridge.bot.commands.driving import DriveCommand
+from tg_bridge.bot.commands.history import HistoryCommands
 from tg_bridge.bot.commands.info import register_info_commands
 from tg_bridge.bot.commands.session import SessionCommands
 from tg_bridge.bot.commands.settings import SettingsCommands
@@ -44,6 +48,7 @@ from tg_bridge.core.launcher_switch import LauncherSwitch
 from tg_bridge.core.linger import LingerService
 from tg_bridge.core.live import LiveRegistry
 from tg_bridge.core.media import MediaService, SonioxTranscriber
+from tg_bridge.core.outbox_drain import KIND_ANSWER, OutboxDrainer
 from tg_bridge.core.removals import Removals
 from tg_bridge.core.permissions import PermissionService
 from tg_bridge.core.plan_approval import PlanFollowUp
@@ -61,17 +66,19 @@ from tg_bridge.core.turn_runner import TurnRunner
 from tg_bridge.core.view_recorder import ViewRecorder, mark_stale_views
 from tg_bridge.core.workers import WorkerPool
 from tg_bridge.daemon.inbox import GROUP_KEY, InboxService
-from tg_bridge.daemon.lifecycle import Lifecycle
+from tg_bridge.daemon.lifecycle import BOT_USERNAME_KEY, Lifecycle
 from tg_bridge.daemon.panes import Panes
 from tg_bridge.daemon.poller import Poller
 from tg_bridge.feed.feed import TurnFeed
 from tg_bridge.logging_ import Logger
 from tg_bridge.paths import Paths
+from tg_bridge.store.artifacts import ArtifactRepo
 from tg_bridge.store.asks import AskRepo
 from tg_bridge.store.forget import TopicForget
 from tg_bridge.store.db import Database
 from tg_bridge.store.inbox import CwdRepo, InboxRepo
 from tg_bridge.store.kv import KvRepo
+from tg_bridge.store.outbox import OutboxRepo
 from tg_bridge.store.rules import RuleRepo
 from tg_bridge.store.sessions import HistoryRepo, SessionRepo
 from tg_bridge.store.turns import TurnRepo
@@ -132,8 +139,9 @@ def _new_fake_telegram(clock: Clock) -> TelegramClient:
 
 
 # the /help text and the setMyCommands menu, in the order of the live BRIDGE_COMMANDS (tg-bridge.py)
-LIVE_MENU_ORDER = ("status", "stop", "mode", "model", "launcher", "new", "clear", "resume", "cwd", "queue", "cost",
-                   "rules", "forget", "drive", "help")
+LIVE_MENU_ORDER = ("board", "status", "stop", "mode", "model", "effort", "launcher", "diff", "files",
+                   "new", "clear", "resume", "history", "search", "last", "fork", "cwd", "queue", "cost",
+                   "rules", "forget", "drive", "doctor", "help")
 
 class _QueueView:
     """What CommandDeps.queues needs (snapshot): a view of the queues the Dispatcher owns."""
@@ -204,10 +212,13 @@ class App:
               environ: Mapping[str, str], telegram: TelegramClient | None,
               registry: BackendRegistry | None, views_on: bool) -> "App":
         openers = OpenerCache(lambda: proxy_url(paths, environ, logger.log))
+        rate = RateGate(clock)
+        kv = KvRepo(db)
+        allowed_group = lambda: kv.get(GROUP_KEY)
         if telegram is None and fake_telegram_requested(paths, environ, logger.log):
             telegram = _new_fake_telegram(clock)
         if telegram is None:
-            telegram = HttpTelegramClient(paths, clock, logger, RateGate(clock), openers)
+            telegram = HttpTelegramClient(paths, clock, logger, rate, openers, allowed_chat=allowed_group)
         if registry is None:
             registry = build_default_registry(config, logger, clock,
                                               title_launcher=title_launcher_from_env(environ))
@@ -215,26 +226,36 @@ class App:
         # repositories and the shared pools and registries
         sessions = SessionRepo(db, clock)
         history = HistoryRepo(db, clock)
-        kv = KvRepo(db)
         rules = RuleRepo(db, clock)
         turns = TurnRepo(db)
         asks = AskRepo(db, clock)
+        artifacts = ArtifactRepo(db, clock)
         inbox_rows = InboxRepo(db, clock)
+        outbox = OutboxRepo(db, clock)
         cwd_paths = CwdRepo(db)
         out = WorkerPool("out", OUT_THREADS, logger)
         media_pool = WorkerPool("media", MEDIA_THREADS, logger)
         search_pool = WorkerPool("search", SEARCH_THREADS, logger)
         title_pool = WorkerPool("title", TITLE_THREADS, logger)
-        messenger = Messenger(telegram, logger, clock)
+        outbox_pool = WorkerPool("outbox", 1, logger)
+        messenger = Messenger(telegram, logger, clock, max_chunks=config.max_output_chunks())
         live = LiveRegistry()
         waits = WaitRouter()
+        media = MediaService(paths, telegram, messenger, openers, SonioxTranscriber(paths, openers, clock), clock)
 
         # turns: permissions, the turn runner, the dispatcher
-        handoff = HandoffService(kv, registry, logger)
-        uploader = Uploader(paths, openers, logger)
+        handoff = HandoffService(kv, registry, logger, artifacts=artifacts)
+        uploader = Uploader(paths, openers, logger, rate=rate, clock=clock, attempts=3, allowed_chat=allowed_group)
         driving = DrivingMode(kv, clock)  # driving mode: answers and cards are also spoken
-        voice = DrivingVoice(driving, Speech(clock, logger, os.path.join(paths.state, "speech")), uploader, messenger,
-                             WorkerPool("voice", 1, logger), clock, logger)
+        voice = DrivingVoice(
+            driving,
+            Speech(clock, logger, os.path.join(paths.state, "speech"), proxy=openers.resolved_proxy),
+            uploader,
+            messenger,
+            WorkerPool("voice", 1, logger),
+            clock,
+            logger,
+        )
         cards = ApprovalCards(messenger, logger, clock, on_posted=voice.card)
         def plan_approved(thread_id: int, chat_id: int, mode: str) -> None:  # the dispatcher is built below
             PlanFollowUp(sessions, dispatcher, messenger, logger)(thread_id, chat_id, mode)
@@ -244,12 +265,33 @@ class App:
         slots = SlotPool(SLOT_COUNT, messenger, live.is_shutting_down)
 
         def feeds(chat_id: int | str, thread_id: int, parked: Callable[[], bool]) -> TurnFeed:
-            return TurnFeed(telegram, logger, clock, chat_id, thread_id, parked=parked)
+            return TurnFeed(
+                telegram, logger, clock, chat_id, thread_id,
+                flush_seconds=config.progress_flush_seconds(),
+                ping_seconds=config.idle_ping_seconds(),
+                parked=parked,
+            )
 
         def views(thread_id: int, topic: str, transport: str, launcher: str) -> ViewRecorder:
             return ViewRecorder(paths.view, thread_id, topic, transport, launcher, clock, logger)
 
-        answers = AnswerSender(telegram, uploader, messenger, logger, clock, on_answer=voice.answer)
+        answers = AnswerSender(
+            telegram, uploader, messenger, logger, clock,
+            on_answer=voice.answer,
+            max_chunks=config.max_output_chunks(),
+            on_failed=lambda cid, tid, body: outbox.enqueue(cid, tid, KIND_ANSWER, {"text": body}),
+        )
+        removals = Removals(clock)  # the marks of the topics being removed: the dispatcher and the remover share them
+        outbox_answers = AnswerSender(
+            telegram, uploader, messenger, logger, clock,
+            on_answer=voice.answer,
+            max_chunks=config.max_output_chunks(),
+            allow_truncate=False,
+        )
+        outbox_drainer = OutboxDrainer(
+            outbox=outbox, answers=outbox_answers, messenger=messenger, config=config, logger=logger,
+            pool=outbox_pool, clock=clock, prune_media=media.prune_inbox, removals=removals,
+        )
         self_turns = SelfTurns(
             config=config, clock=clock, logger=logger, feeds=feeds, views=views if views_on else None,
             permissions=permissions, handoff=handoff, waits=waits, live=live, turns=turns, answers=answers,
@@ -262,10 +304,9 @@ class App:
             history=history, rules=rules, turns=turns, kv=kv, handoff=handoff, feeds=feeds, clock=clock,
             logger=logger, base_env=dict(environ), errfile_dir=paths.turns,
             views=views if views_on else None, view_dir=paths.view if views_on else "", linger=linger,
-            memory_dir=paths.memory, note=lambda: drive_note(driving))
+            memory_dir=paths.memory, note=lambda: drive_note(driving), artifacts=artifacts)
         titles = TitleService(backend=registry.get(BACKEND_CLAUDE), sessions=sessions, messenger=messenger,
                               pool=title_pool, logger=logger)
-        removals = Removals(clock)  # the marks of the topics being removed: the dispatcher and the remover share them
         # the terminal guard: built before the dispatcher, whose before_turn hook settles a deferred change first
         terminal = TerminalGuard(view_dir=paths.view if views_on else "", live=live, clock=clock)
         dispatcher = Dispatcher(
@@ -277,31 +318,39 @@ class App:
         remover = TopicRemover(
             live=live, linger=linger, dispatcher=dispatcher,
             forget=TopicForget(db=db, sessions=sessions, history=history, rules=rules, asks=asks, inbox=inbox_rows,
-                               kv=kv),
+                               kv=kv, outbox=outbox, artifacts=artifacts),
             client=telegram, kv=kv, group_key=GROUP_KEY, view_dir=paths.view if views_on else "", logger=logger,
             clock=clock, removals=removals)
-        probe = TopicProbe(
-            sessions=sessions, kv=kv, live=live, linger=linger, remover=remover, client=telegram, group_key=GROUP_KEY,
-            view_dir=paths.view if views_on else "", logger=logger, clock=clock,
-            interval=config.topic_probe_seconds())
         delete_requests = DeleteRequests(view_dir=paths.view, sessions=sessions, remover=remover, logger=logger)
 
         # bot: topics, folders, launchers, commands and taps
         topics = TopicResolver(config=config, kv=kv, sessions=sessions, logger=logger)
         cwd = CwdService(sessions=sessions, kv=kv, paths=cwd_paths, messenger=messenger, live=live,
                          search_pool=search_pool, out_pool=out, logger=logger, clock=clock, handoff=handoff)
-        launchers = LauncherSwitch(config, sessions, history, handoff, registry)
+        launchers = LauncherSwitch(config, sessions, history, handoff, registry, kv=kv)
         keep = KeepGuard(linger=linger, live=live)  # one guard: its cards are answered by the taps below
         stops = SessionCommands(config=config, sessions=sessions, history=history, live=live, backends=registry,
                                 messenger=messenger, clock=clock, logger=logger, handoff=handoff, linger=linger,
                                 keep=keep, terminal=terminal)
         settings = SettingsCommands(config=config, sessions=sessions, live=live, backends=registry,
                                     permissions=permissions, launchers=launchers, cwd=cwd, logger=logger, keep=keep)
-        commands = CommandRegistry()
+        board_cmd = BoardCommand(config=config, sessions=sessions, backends=registry, live=live,
+                                 dispatcher=dispatcher, linger=linger, outbox=outbox)
+        diff_cmd = DiffFilesCommands(sessions=sessions, uploader=uploader, artifacts=artifacts,
+                                     messenger=messenger, out=out, clock=clock)
+        history_cmd = HistoryCommands(config=config, sessions=sessions, artifacts=artifacts, answers=answers,
+                                      launchers=launchers, live=live, keep=keep)
+        commands = CommandRegistry(require_identity_for_mention=True)
+        saved_bot = kv.get(BOT_USERNAME_KEY)
+        if saved_bot:
+            commands.set_bot_username(saved_bot)
         register_info_commands(commands)
         stops.register(commands)
         settings.register(commands)
         DriveCommand(driving, logger).register(commands)
+        board_cmd.register(commands)
+        diff_cmd.register(commands)
+        history_cmd.register(commands)
         commands.set_menu_order(LIVE_MENU_ORDER)
         deps = CommandDeps(config=config, sessions=sessions, turns=turns, rules=rules, kv=kv, live=live,
                            queues=_QueueView(dispatcher), backends=registry, messenger=messenger, out=out,
@@ -319,8 +368,9 @@ class App:
                     DriveTaps(mode=driving, logger=logger),
                     TerminalTaps(terminal=terminal)):
             tap.register(router)
+        board_cmd.register_taps(router)
+        diff_cmd.register_taps(router)
         panes = Panes(clock=clock)
-        media = MediaService(paths, telegram, messenger, openers, SonioxTranscriber(paths, openers, clock), clock)
         handler = MessageHandler(
             config=config, topics=topics, sessions=sessions, kv=kv, inbox=inbox_rows, dispatcher=dispatcher,
             permissions=permissions, live=live, cwd=cwd, commands=commands, command_deps=deps, backends=registry,
@@ -330,10 +380,22 @@ class App:
         inbox = InboxService(inbox=inbox_rows, kv=kv, sessions=sessions, messenger=messenger, messages=handler,
                              callbacks=router, spool_dir=paths.spool, clock=clock, logger=logger,
                              allowed_user_ids=config.allow_user_ids)
-        poller = Poller(telegram=telegram, inbox=inbox, kv=kv, sessions=sessions, messenger=messenger,
-                        config=config, clock=clock, logger=logger)
         lifecycle = Lifecycle(live=live, permissions=permissions, kv=kv, messenger=messenger, telegram=telegram,
-                              commands=commands, clock=clock, logger=logger)
+                              commands=commands, clock=clock, logger=logger, inbox=inbox_rows, outbox=outbox)
+        poller = Poller(telegram=telegram, inbox=inbox, kv=kv, sessions=sessions, messenger=messenger,
+                        config=config, clock=clock, logger=logger,
+                        on_online=lifecycle.sync_telegram_state,
+                        drain_outbox=outbox_drainer.trigger,
+                        on_network_error=openers.reset)
+        DoctorCommand(
+            paths=paths, config=config, sessions=sessions, inbox=inbox_rows, outbox=outbox,
+            proxy=openers.resolved_proxy, is_offline=poller.is_offline,
+            commands_synced=lambda: lifecycle.commands_synced,
+        ).register(commands)
+        probe = TopicProbe(
+            sessions=sessions, kv=kv, live=live, linger=linger, remover=remover, client=telegram, group_key=GROUP_KEY,
+            view_dir=paths.view if views_on else "", logger=logger, clock=clock,
+            interval=config.topic_probe_seconds(), is_offline=poller.is_offline, confirm_rounds=2)
         return cls(paths=paths, config=config, logger=logger, clock=clock, db=db, client=telegram,
                    registry=registry, kv=kv, sessions=sessions, live=live, permissions=permissions,
                    dispatcher=dispatcher, commands=commands, handler=handler, router=router, inbox=inbox,

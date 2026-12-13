@@ -102,6 +102,7 @@ class SessionSpec:
     tui_size: tuple[int, int] = DEFAULT_TUI_SIZE  # (rows, cols) of the TUI's pseudo-terminal
     attach: AttachSpec | None = None  # set: the turn runs in that terminal session (no process is spawned)
     memory_dir: str = ""            # the topic's own auto-memory folder; '' = Claude Code's default (per cwd)
+    effort: str | None = None       # reasoning effort override ('low'|'medium'|'high'|'xhigh'), or None for CLI default
 
 
 class RuleMatcher(Protocol):

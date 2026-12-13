@@ -1,48 +1,20 @@
-"""Dispatcher: the serial runner of each topic (C15). The queue data lives in tg_bridge.core.topic_queues.
+"""Dispatcher: the serial runner of each topic (C15). Queue data lives in tg_bridge.core.topic_queues.
 
-Port of the live file's _dispatchers, _dispatch and the runner part of _continue_message (tg-bridge.py:2200-2276,
-3280-3330). A topic runs one turn at a time. Messages that arrive while a turn runs wait in the topic's queue. A media
-message's placeholder is waited for (at most MEDIA_WAIT_SECONDS) when it reaches the head of the queue.
-
-Batches: before it takes a turn, the runner settles (core/arrivals): it waits while messages keep arriving, so a
-forwarded batch is all queued. TopicQueues.take_head then hands over the head and the rest of its burst group as one
-turn, with the merged text and images, and every inbox row of the batch is marked, replayed or dropped together.
-
-Dispatcher starts one daemon runner thread per idle topic. The runner marks the inbox row done when its turn starts,
-sends the typing action, takes a slot, runs the TurnRunner, then sends the answer or the error and submits the title
-job. A turn that a restart stopped keeps its inbox row done (recover() reports it). A turn that a shutdown refused
-before it ran puts its row back to pending, so the next start replays it.
-
-Linger: while the LingerControl holds the topic's kept session, the runner stays on the topic (its queue keeps the
-topic busy) and calls wait_once on each tick, which runs the session's self turns and checks its end conditions. A
-message to an idle kept session is handed over quietly (HANDED) and wakes the tick. The two waits a head message can
-block in (the media placeholder and the slot permit) are sliced while the topic is held, so the ticks keep running.
-
-Threads: the inbound handler calls deliver and reserve on its own thread; each topic's runner thread runs _run, with the
-hold ticks inside it.
-
-Terminal: with a view folder, the head message waits for the terminal claims of the topic (core/terminal_wait). A
-claim with a pane and a session uuid is attachable: when its pane is idle, the message runs as a turn in that terminal
-session (TerminalTurn.attach set; no turn mark is taken, the process belongs to the terminal). A pane that is not ready
-when the turn is about to paste (TerminalNotReady) sends the message back into that wait, with no reply. A claim without
-them keeps the old wait. Otherwise a turn starts only when no claim is live: the check and the turn mark are one step
-under the topic's claim lock (terminal_claim.begin_turn). The mark stays while the topic's process may run: after a
-kept session's turn it stays until the hold ends (the tick that ends it clears it), and a turn that left no kept session
-clears it when it ends (terminal_claim.end_turn). A begun turn keeps its mark through its slot wait: the hold ticks of
-that wait never clear it, since the turn is about to spawn its process. Without a view folder the terminal is not
-checked at all. The before_turn hook runs after the wait, before a turn the bridge spawns (not an attached one).
-
-Lock map: none. TopicQueues and LingerService guard their own data; nothing is called under a lock here. The claim lock
-is an fcntl file lock taken inside terminal_claim, and only file I/O runs under it.
+A topic runs one turn at a time; messages arriving mid-turn wait in its queue. Forwarded bursts settle before taking the
+head batch, and media placeholders wait up to MEDIA_WAIT_SECONDS. Each runner thread atomically marks the batch done and
+writes its active:<thread> marker before calling TurnRunner, then sends the answer/error and submits the title job.
+Linger holds keep the runner alive to tick background self-turns and wake on new messages. Terminal claims (view_dir)
+gate spawned turns or attach to an idle terminal pane. Lock map: none (TopicQueues/LingerService guard their own state).
 """
 
+import json
 import math
 import threading
 import time
 from collections.abc import Callable, Iterable
 
 from tg_bridge.agents.base import AttachSpec
-from tg_bridge.clock import Clock, SystemClock
+from tg_bridge.clock import Clock, SystemClock, utc_stamp
 from tg_bridge.config import Config
 from tg_bridge.core import terminal_claim
 from tg_bridge.core.arrivals import Arrivals
@@ -55,7 +27,7 @@ from tg_bridge.core.titles import TitleService
 from tg_bridge.core.topic_queues import (
     Admission, Delivery, Placeholder, QueuedItem, TopicQueues, _Entry, _Head, _HeadKind,
 )
-from tg_bridge.core.turn_runner import TurnRunner
+from tg_bridge.core.turn_runner import TurnRunner, active_key
 from tg_bridge.core.turn_text import NO_OUTPUT, RESTART_TEXT
 from tg_bridge.logging_ import Logger
 from tg_bridge.store.inbox import InboxRepo
@@ -378,18 +350,14 @@ class Dispatcher:
             self._logger.log(f"terminal: thread {thread_id} turn end not recorded: {str(exc)[:SEND_ERROR_CHARS]}")
 
     def _run_turn(self, thread_id: int, topic: str, head: _Head, attach: AttachSpec | None) -> bool | None:
-        """The turn of one queued batch. False: the runner must stop (restart stop, shutdown refusal). None: the
-        terminal session was not ready (busy, text typed in it, or gone): nothing ran, the rows are pending again and
-        the batch goes back into the terminal wait. A topic removed before the turn spawns gets no turn: the batch is
-        dropped here (checked before any write and after the slot). attach names the terminal session the turn runs in
-        (None: the bridge spawns its own process). Every update_id of the batch is marked, replayed or dropped as one."""
+        """Runs one queued batch as a turn. False stops the runner; None returns the batch to TerminalWait."""
         chat_id = head.entry.chat_id
         if self._removals.active(thread_id):
             self._drop_removing(thread_id, self._ids_of(head))
             return True
         try:
-            # the turn starts now: a restart from here is reported by recover(), not re-run
-            self._mark_done(self._ids_of(head))
+            # claim while waiting for a slot so a crash during slot wait replays safely; mark done once turn starts
+            self._mark_claimed(self._ids_of(head))
             self._typing(chat_id, thread_id)
             slot = self._slots.new_slot(chat_id, thread_id)
             if not self._take_slot(thread_id, slot):  # a shutdown came while the batch waited: it replays on restart
@@ -400,6 +368,7 @@ class Dispatcher:
                 self._drop_removing(thread_id, self._ids_of(head))
                 return True
             try:
+                self._complete_and_activate(self._ids_of(head), thread_id, chat_id, topic)
                 reply = self._turns.run(thread_id=thread_id, chat_id=chat_id, topic=topic, text=head.text,
                                         sender=head.entry.sender, slot=slot, images=head.images, attach=attach)
             finally:
@@ -436,14 +405,24 @@ class Dispatcher:
         except Exception as exc:  # cosmetic only: the turn must run regardless
             self._logger.log(f"sendChatAction: {str(exc)[:SEND_ERROR_CHARS]}")
 
-    def _mark_done(self, update_ids: Iterable[int | None]) -> None:
-        ids = [update_id for update_id in update_ids if update_id is not None]
-        if ids:
+    def _mark_claimed(self, update_ids: Iterable[int | None]) -> None:
+        ids = [u for u in update_ids if u is not None]
+        if ids and hasattr(self._inbox, "claim_many"): self._inbox.claim_many(ids)
+
+    def _complete_and_activate(self, update_ids: Iterable[int | None], thread_id: int, chat_id: int | str, topic: str) -> None:
+        ids = [u for u in update_ids if u is not None]
+        if hasattr(self._inbox, "complete_with_active"):
+            val = json.dumps({"chat_id": chat_id, "name": topic, "started": utc_stamp(self._clock.now())})
+            self._inbox.complete_with_active(ids, active_key(thread_id), val)
+        elif ids:
             self._inbox.done_many(ids)
 
+    def _mark_done(self, update_ids: Iterable[int | None]) -> None:
+        ids = [u for u in update_ids if u is not None]
+        if ids: self._inbox.done_many(ids)
+
     def _replay_later(self, update_ids: list[int]) -> None:
-        if update_ids:
-            self._inbox.mark_pending_many(update_ids)
+        if update_ids: self._inbox.mark_pending_many(update_ids)
 
     @staticmethod
     def _ids_of(head: _Head) -> list[int]:

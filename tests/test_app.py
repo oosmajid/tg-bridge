@@ -169,8 +169,11 @@ class AppEndToEndTests(unittest.TestCase):
     def test_the_menu_and_help_list_the_commands_in_the_live_order(self) -> None:
         """The /help text and the setMyCommands menu both follow the live BRIDGE_COMMANDS order (STEP 57 compares them)."""
         words = [word for word, _ in self.app.commands.bridge_commands()]
-        self.assertEqual(words, ["status", "stop", "mode", "model", "launcher", "new", "clear", "resume", "cwd", "queue",
-                                 "cost", "rules", "forget", "drive", "help"])
+        self.assertEqual(words, [
+            "board", "status", "stop", "mode", "model", "effort", "launcher", "diff", "files",
+            "new", "clear", "resume", "history", "search", "last", "fork", "cwd", "queue", "cost",
+            "rules", "forget", "drive", "doctor", "help",
+        ])
 
     def test_the_command_registry_holds_the_info_session_and_settings_commands(self) -> None:
         for word in ("help", "status", "cost", "stop", "new", "resume", "mode", "model", "launcher", "cwd"):

@@ -96,10 +96,16 @@ class CommandContext:
 class CommandRegistry:
     """The name table of the bridge commands. Words are unique across commands and aliases."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_identity_for_mention: bool = False) -> None:
         self._by_word: dict[str, Command] = {}
         self._menu: list[tuple[str, str]] = []  # (word, help) in registration order: /help and setMyCommands
         self._order: dict[str, int] = {}        # the menu order set by set_menu_order; other words follow it
+        self._bot_username: str = ""
+        self._require_identity_for_mention = require_identity_for_mention
+
+    def set_bot_username(self, username: str) -> None:
+        """Stores this bot's username (without '@') so /cmd@OtherBot is ignored."""
+        self._bot_username = username.lstrip("@").strip().lower()
 
     def register(self, command: Command) -> None:
         """Adds a command and its aliases. ValueError for a malformed word or a word that is already registered."""
@@ -130,13 +136,39 @@ class CommandRegistry:
         fallback = len(self._order)
         return tuple(sorted(self._menu, key=lambda item: self._order.get(item[0], fallback)))
 
+    def is_foreign_command(self, text: str | None) -> bool:
+        """True when text starts with /cmd@OtherBot where OtherBot differs from this bot's username (or when bot
+        identity is required for @mentions and not yet known)."""
+        parts = (text or "").strip().split(None, 1)
+        if not parts or not parts[0].startswith("/"):
+            return False
+        head = parts[0][1:]
+        if "@" not in head:
+            return False
+        _, target_bot = head.split("@", 1)
+        if not target_bot:
+            return False
+        if not self._bot_username:
+            return self._require_identity_for_mention
+        return target_bot.lower() != self._bot_username
+
     def dispatch(self, deps: CommandDeps, chat_id: int | str, thread_id: int, topic: str, text: str | None) -> bool:
         """Runs the command the text starts with. True when it was a registered command (it is then answered here and
         never queued); False for anything else, so it reaches the agent as text."""
         parts = (text or "").strip().split(None, 1)
         if not parts or not parts[0].startswith("/"):
             return False
-        word = parts[0][1:].split("@", 1)[0].lower()
+        head = parts[0][1:]
+        if "@" in head:
+            word_part, target_bot = head.split("@", 1)
+            if self._bot_username:
+                if target_bot.lower() != self._bot_username:
+                    return False
+            elif self._require_identity_for_mention:
+                return False
+            word = word_part.lower()
+        else:
+            word = head.lower()
         command = self._by_word.get(word)
         if command is None:
             return False

@@ -303,12 +303,12 @@ class ModelTests(SettingsCase):
         self.assertEqual(self.row().model, "", "a no-argument /model stores nothing")
 
     def test_model_alone_for_a_backend_without_a_model_list_is_plain_text(self) -> None:
-        """A Codex topic whose launcher lists no models: the picker is plain text, with the not-live note."""
+        """A Codex topic whose launcher lists no models falls back to Codex default models with the not-live note."""
         self.sessions.set_launcher_pick(THREAD, "codex")
         self.sessions.set_backend(THREAD, "codex")
         self.run_cmd("/model")
         self.assertEqual(self.last(), "🧠 model: default\napplies from your next message")
-        self.assertEqual(self.labels(), [])
+        self.assertIn("✓ default", self.labels())
 
     def test_typed_model_is_stored_and_default_clears_it(self) -> None:
         """Labels: C: typed /model haiku persists; C: /model Default clears the model; D: /model sonnet is stored.

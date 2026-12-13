@@ -167,7 +167,7 @@ class PermissionsAndElicitationTests(unittest.TestCase):
 
 class RequestFilterTests(unittest.TestCase):
     def test_non_approval_server_requests_are_not_ours(self):
-        for method in ("item/tool/requestUserInput", "item/tool/call", "account/chatgptAuthTokens/refresh",
+        for method in ("item/tool/call", "account/chatgptAuthTokens/refresh",
                        "attestation/generate", "applyPatchApproval", "unknown/method"):
             self.assertFalse(approvals.is_approval(method), method)
             self.assertIsNone(approvals.request_from_frame(method, {}, 3), method)

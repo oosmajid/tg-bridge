@@ -170,7 +170,8 @@ class StatusTextTests(unittest.TestCase):
         self.assertEqual(status_text(StatusEvent(kind="compacting")), "🗜 compacting")
 
     def test_other_kinds_do_not_change_the_header(self) -> None:
-        self.assertIsNone(status_text(StatusEvent(kind="warning", detail="x")))
+        self.assertEqual(status_text(StatusEvent(kind="warning", detail="x")), "⚠️ x")
+        self.assertIsNone(status_text(StatusEvent(kind="other", detail="x")))
         self.assertIsNone(status_text(StatusEvent(kind="subagent")))
 
 

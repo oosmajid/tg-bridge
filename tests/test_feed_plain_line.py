@@ -128,7 +128,8 @@ class UsageStatusAndHiddenTests(unittest.TestCase):
                          "🔁 API retry 2/5")
 
     def test_status_without_a_note_is_hidden(self) -> None:
-        self.assertIsNone(plain_line(StatusEvent(kind="warning", detail="x"), CWD))
+        self.assertEqual(plain_line(StatusEvent(kind="warning", detail="x"), CWD), "⚠️ x")
+        self.assertIsNone(plain_line(StatusEvent(kind="other", detail="x"), CWD))
 
     def test_events_the_feed_does_not_show_are_hidden(self) -> None:
         hidden = (

@@ -23,7 +23,10 @@ import os
 from tg_bridge.agents.registry import BackendRegistry
 from tg_bridge.config import Config, LauncherError, LauncherSpec
 from tg_bridge.core.handoff import HandoffService
+from tg_bridge.store.kv import KvRepo
 from tg_bridge.store.sessions import HistoryRepo, SessionRecord, SessionRepo
+
+MODEL_PREF_PREFIX = "lmodel:"
 
 KIND_CHANGED = "changed"
 KIND_SAME = "same"
@@ -50,12 +53,13 @@ class LauncherSwitch:
     """
 
     def __init__(self, config: Config, sessions: SessionRepo, history: HistoryRepo, handoff: HandoffService,
-                 registry: BackendRegistry) -> None:
+                 registry: BackendRegistry, kv: KvRepo | None = None) -> None:
         self._config = config
         self._sessions = sessions
         self._history = history
         self._handoff = handoff
         self._registry = registry
+        self._kv = kv
 
     def set(self, thread: int, name: str, live: object | None, new: str) -> tuple[str, str]:
         """Switches topic `thread` (configured as topic `name`) to launcher `new`. Returns (kind, reply).
@@ -112,9 +116,17 @@ class LauncherSwitch:
 
     def _switch_backend(self, thread: int, current: LauncherSpec, target: LauncherSpec, uuid: str, cwd: str,
                         has_history: bool) -> tuple[str, str]:
+        row = self._sessions.get(thread)
         prepared = self._handoff.prepare(thread, current.backend, current, uuid or None, cwd)
-        self._store_pick(thread, target)
-        self._sessions.new_session(thread)
+        restored = ""
+        if row is not None and self._kv is not None:
+            cur_key = f"{MODEL_PREF_PREFIX}{thread}:{current.name}"
+            if row.model:
+                self._kv.set(cur_key, row.model)
+            else:
+                self._kv.delete(cur_key)
+            restored = self._kv.get(f"{MODEL_PREF_PREFIX}{thread}:{target.name}") or ""
+        self._sessions.apply_backend_switch(thread, target.name, target.backend, restored)
         if prepared:
             return KIND_CHANGED, HANDOFF_TEXT.format(name=target.name)
         if has_history:

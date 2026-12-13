@@ -19,14 +19,17 @@ from types import MappingProxyType
 from typing import Any
 
 from tg_bridge.agents.codex.rules import always_rule, prefix_text
-from tg_bridge.agents.events import ApprovalRequest, ApprovalWithdrawn, Decision
+from tg_bridge.agents.events import ApprovalRequest, ApprovalWithdrawn, Decision, Question
 
 COMMAND_METHOD = "item/commandExecution/requestApproval"
 FILE_METHOD = "item/fileChange/requestApproval"
 PERMISSIONS_METHOD = "item/permissions/requestApproval"
 ELICITATION_METHOD = "mcpServer/elicitation/request"
+USER_INPUT_METHOD = "item/tool/requestUserInput"
 RESOLVED_METHOD = "serverRequest/resolved"
-APPROVAL_METHODS = frozenset({COMMAND_METHOD, FILE_METHOD, PERMISSIONS_METHOD, ELICITATION_METHOD})
+APPROVAL_METHODS = frozenset({
+    COMMAND_METHOD, FILE_METHOD, PERMISSIONS_METHOD, ELICITATION_METHOD, USER_INPUT_METHOD,
+})
 UNSUPPORTED_ERROR_CODE = -32601
 UNSUPPORTED_MESSAGE = "unsupported by tg-bridge"
 SCHEMA_DECISIONS = frozenset({"accept", "decline", "cancel"})   # the default when availableDecisions is absent
@@ -116,6 +119,8 @@ def request_from_frame(method: str, params: Mapping[str, Any], request_id: int, 
         return _file(request_id, body, changes, cwd, raw)
     if method == PERMISSIONS_METHOD:
         return _permissions(request_id, body, cwd, raw)
+    if method == USER_INPUT_METHOD:
+        return _user_input(request_id, body, raw)
     return _elicitation(request_id, body, raw)
 
 
@@ -127,10 +132,14 @@ def withdrawn(params: Mapping[str, Any]) -> ApprovalWithdrawn | None:
     return ApprovalWithdrawn(approval_id=approval_id_for(request_id))
 
 
-def result_for(req: ApprovalRequest, decision: Decision) -> dict[str, Any]:
+def result_for(req: ApprovalRequest, decision: Decision, *, answers: dict | None = None) -> dict[str, Any]:
     """The `result` object to answer the server request with. Raises ValueError for a choice that was not offered."""
     if decision not in req.choices:
         raise ValueError(f"{decision.name} is not offered for this {req.kind} approval")
+    if req.kind == "question":
+        if decision is Decision.DENY:
+            return {"answers": {}}
+        return _question_result(req, answers or {})
     if req.kind == "permissions":
         granted = {} if decision is Decision.DENY else _granted(req.input.get("permissions"))
         return {"permissions": granted, "scope": "turn"}
@@ -142,6 +151,62 @@ def result_for(req: ApprovalRequest, decision: Decision) -> dict[str, Any]:
         return {"decision": "cancel" if req.deny_aborts_turn else "decline"}
     # ONCE, TURN and ALWAYS are all a plain accept: the bridge keeps the rule and the turn-wide auto-accept itself
     return {"decision": "accept"}
+
+
+def _question_result(req: ApprovalRequest, answers: Mapping[str, Any]) -> dict[str, Any]:
+    """Maps question-text -> answer into Codex requestUserInput's {answers: {id: {answers: [text]}}} format."""
+    qids = req.input.get("question_ids") if isinstance(req.input, Mapping) else None
+    id_map = qids if isinstance(qids, Mapping) else {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for idx, q in enumerate(req.questions):
+        val = answers.get(q.text)
+        if val is None:
+            continue
+        qid = str(id_map.get(q.text) or f"q{idx}")
+        out[qid] = {"answers": [str(val)]}
+    return {"answers": out}
+
+
+def _user_input(request_id: int, params: dict[str, Any], raw: dict[str, Any]) -> ApprovalRequest | None:
+    raw_questions = params.get("questions")
+    if not isinstance(raw_questions, list) or not raw_questions:
+        return None
+    questions: list[Question] = []
+    qids: dict[str, str] = {}
+    for idx, item in enumerate(raw_questions):
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("isSecret") or item.get("secret"):
+            return None  # never echo secret prompts/answers into a Telegram group chat
+        base_text = _text(item.get("question")) or _text(item.get("header")) or f"Question {idx + 1}"
+        qtext = base_text
+        dup = 2
+        while qtext in qids:
+            qtext = f"{base_text} ({dup})"
+            dup += 1
+        opts_raw = item.get("options")
+        opts: list[str] = []
+        if isinstance(opts_raw, list):
+            for opt in opts_raw:
+                if isinstance(opt, Mapping) and _text(opt.get("label")):
+                    opts.append(_text(opt.get("label")))
+                elif isinstance(opt, str) and opt.strip():
+                    opts.append(opt.strip())
+        questions.append(Question(text=qtext, options=tuple(opts)))
+        qid = _text(item.get("id")) or f"q{idx}"
+        qids[qtext] = qid
+    if not questions:
+        return None
+    return ApprovalRequest(
+        approval_id=approval_id_for(request_id),
+        kind="question",
+        tool="requestUserInput",
+        input={"question_ids": qids},
+        summary=questions[0].text[:SUMMARY_CHARS],
+        choices=frozenset({Decision.ALLOW_ONCE, Decision.DENY}),
+        questions=tuple(questions),
+        raw=raw,
+    )
 
 
 def _granted(requested: Any) -> dict[str, Any]:

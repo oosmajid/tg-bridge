@@ -40,7 +40,7 @@ PLAN_HEAD = "📋 Plan — read it, then run it, ask for changes or reject it"
 PLAN_ABOVE_TEXT = "📋 The plan is in the messages above — run it, ask for changes or reject it"
 PLAN_CARD_CHARS = 3500  # a longer plan is sent as plain messages before its card, which then only holds the buttons
 PLAN_CHUNK_CHARS = 3500  # one message of a long plan; every part is sent (Messenger.send_text would cut a long text)
-PLAN_CHANGE_WAIT_TEXT = "\n\n✏️ type what to change in this topic — your next message goes to Claude"
+PLAN_CHANGE_WAIT_TEXT = "\n\n✏️ type what to change in this topic — your next message goes to the agent"
 DENY_WARNING = "\n⚠️ Deny stops this turn"
 OUTCOME = MappingProxyType({
     "allow": "✅ allowed",
@@ -117,11 +117,19 @@ class _View:
 
 
 def _detail(request: ApprovalRequest) -> str:
-    """The line under the card title: the command or the path, else the input as JSON. Cut to DETAIL_CHARS."""
+    """The line under the card title: the command, path(s), else the input as JSON. Cut to DETAIL_CHARS."""
     for key in DETAIL_KEYS:
         value = request.input.get(key)
         if isinstance(value, str) and value:
             return value[:DETAIL_CHARS]
+    paths = request.input.get("paths")
+    if isinstance(paths, list) and paths:
+        shown = "\n".join(f"• {p}" for p in paths if isinstance(p, str) and p)
+        reason = request.input.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            shown = f"{shown}\n({reason.strip()})" if shown else reason.strip()
+        if shown:
+            return shown[:DETAIL_CHARS]
     return json.dumps(request.input, ensure_ascii=False)[:DETAIL_CHARS]
 
 

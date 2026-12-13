@@ -13,8 +13,10 @@ Threads: any. Lock map: none; the module holds no state.
 """
 
 import os
+import subprocess
 
 PROC = "/proc"
+PS_TIMEOUT_SECONDS = 5.0
 
 
 def _ppid(stat: str) -> int:
@@ -24,24 +26,52 @@ def _ppid(stat: str) -> int:
     return int(fields[1])
 
 
-def _parent_of(pid: int) -> int | None:
-    """The ppid of pid read from /proc, or None when the entry is gone or unreadable."""
+def _ps_parents() -> dict[int, int]:
+    """Fallback pid -> ppid map from `ps -axo pid=,ppid=` when /proc is unavailable (macOS/BSD)."""
     try:
-        with open(os.path.join(PROC, str(pid), "stat"), encoding="utf-8", errors="replace") as handle:
-            return _ppid(handle.read())
-    except (OSError, ValueError, IndexError):
-        return None
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=PS_TIMEOUT_SECONDS,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    parents: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parents[int(parts[0])] = int(parts[1])
+    return parents
+
+
+def _parent_of(pid: int, ps_map: dict[int, int] | None = None) -> int | None:
+    """The ppid of pid read from /proc (or from ps on systems without /proc), or None when unavailable."""
+    if os.path.isdir(PROC):
+        try:
+            with open(os.path.join(PROC, str(pid), "stat"), encoding="utf-8", errors="replace") as handle:
+                return _ppid(handle.read())
+        except (OSError, ValueError, IndexError):
+            return None
+    mapping = _ps_parents() if ps_map is None else ps_map
+    return mapping.get(pid)
 
 
 def _children_by_parent() -> dict[int, list[int]]:
-    """Maps each ppid to its pids, from a scan of /proc."""
+    """Maps each ppid to its pids, from a scan of /proc or a `ps` snapshot on systems without /proc."""
     children: dict[int, list[int]] = {}
-    for name in os.listdir(PROC):
-        if not name.isdigit():
-            continue
-        parent = _parent_of(int(name))
-        if parent is not None:
-            children.setdefault(parent, []).append(int(name))
+    if os.path.isdir(PROC):
+        for name in os.listdir(PROC):
+            if not name.isdigit():
+                continue
+            parent = _parent_of(int(name))
+            if parent is not None:
+                children.setdefault(parent, []).append(int(name))
+        return children
+    for child, parent in _ps_parents().items():
+        children.setdefault(parent, []).append(child)
     return children
 
 
@@ -49,10 +79,11 @@ def _ancestry() -> set[int]:
     """The caller's pid and each ancestor up to pid 1. The walk stops at an unreadable entry or at a loop, and returns
     what it has reached."""
     chain: set[int] = set()
+    ps_map = None if os.path.isdir(PROC) else _ps_parents()
     pid = os.getpid()
     while pid > 0 and pid not in chain:
         chain.add(pid)
-        parent = _parent_of(pid)
+        parent = _parent_of(pid, ps_map=ps_map)
         if parent is None:
             break
         pid = parent

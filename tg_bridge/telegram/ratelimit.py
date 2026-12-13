@@ -45,23 +45,35 @@ class RateGate:
         self._feed_cap = feed_per_min
         self._retry_after_max = retry_after_max
         self._lock = threading.Lock()
-        self._stamps: deque[float] = deque()  # clock.monotonic() stamps of the sends in the last minute
+        self._stamps: deque[float] = deque()  # clock.monotonic() stamps of all sends in the last minute
+        self._feed_stamps: deque[float] = deque()  # clock.monotonic() stamps of feed sends in the last minute
         self._flood_until = 0.0  # a 429 keeps the gate closed until this clock.monotonic() time
 
     def slot(self, feed: bool = False) -> None:
-        """Block until the send budget has room, then take one slot. feed=True uses the feed's smaller cap."""
-        cap = self._feed_cap if feed else self._group_cap
+        """Block until the send budget has room, then take one slot. feed=True is capped at feed_per_min of its own
+        sends as well as the total group_per_min cap, so ordinary replies do not starve the feed while capacity remains."""
         while True:
             with self._lock:
                 now = self._clock.monotonic()
                 while self._stamps and now - self._stamps[0] >= WINDOW_SECONDS:
                     self._stamps.popleft()
+                while self._feed_stamps and now - self._feed_stamps[0] >= WINDOW_SECONDS:
+                    self._feed_stamps.popleft()
                 wait = self._flood_until - now
-                if wait <= 0 and len(self._stamps) < cap:
+                group_ok = len(self._stamps) < self._group_cap
+                feed_ok = (not feed) or len(self._feed_stamps) < self._feed_cap
+                if wait <= 0 and group_ok and feed_ok:
                     self._stamps.append(now)
+                    if feed:
+                        self._feed_stamps.append(now)
                     return
                 if wait <= 0:
-                    wait = self._stamps[0] + WINDOW_SECONDS - now
+                    waits: list[float] = []
+                    if not group_ok:
+                        waits.append(self._stamps[0] + WINDOW_SECONDS - now)
+                    if not feed_ok:
+                        waits.append(self._feed_stamps[0] + WINDOW_SECONDS - now)
+                    wait = max(waits) if waits else MIN_POLL_SECONDS
             self._clock.sleep(max(wait, MIN_POLL_SECONDS))
 
     def flood_wait(self, retry_after: float | int | None) -> int:

@@ -33,6 +33,7 @@ ButtonRows = list[list[tuple[str, str | CallbackData]]]
 
 KIND_MODEL = "mo"
 KIND_MODE = "md"
+KIND_EFFORT = "ef"
 KIND_LAUNCHER = "la"
 KIND_RESUME = "rs"
 KIND_RULE_DELETE = "rf"
@@ -117,6 +118,14 @@ def mode_picker(thread: int, modes: Sequence[ModeChoice], current: str, live: bo
     options = [(mode.label, mode.key, index) for index, mode in enumerate(modes)]
     text = _with_note(f"🛡 mode: {current}", live)
     return Picker(text, picker_rows(thread, KIND_MODE, options, current))
+
+
+def effort_picker(thread: int, efforts: Sequence[str], current: str | None) -> Picker:
+    """The /effort picker: reasoning effort buttons (applies from the next message)."""
+    shown = current or DEFAULT_MODEL
+    options = [(effort, effort, effort) for effort in efforts if _fits(thread, KIND_EFFORT, effort)]
+    text = _with_note(f"🎛 effort: {shown}", False)
+    return Picker(text, picker_rows(thread, KIND_EFFORT, options, shown))
 
 
 def _launcher_label(spec: LauncherSpec) -> str:

@@ -26,6 +26,7 @@ from tg_bridge.agents.registry import BackendRegistry
 from tg_bridge.bot.commands.base import Command, CommandContext, CommandRegistry
 from tg_bridge.bot.commands.info import launcher_state
 from tg_bridge.bot.keep_guard import (
+    WHAT_EFFORT,
     WHAT_FOLDER,
     WHAT_LAUNCHER,
     WHAT_MODE,
@@ -36,7 +37,7 @@ from tg_bridge.bot.keep_guard import (
     same_folder,
 )
 from tg_bridge.bot.live_actions import apply_model, spawn
-from tg_bridge.bot.pickers import launcher_picker, mode_picker, model_picker
+from tg_bridge.bot.pickers import effort_picker, launcher_picker, mode_picker, model_picker
 from tg_bridge.config import Config
 from tg_bridge.core.cwd import CwdService, cwd_reply
 from tg_bridge.core.launcher_switch import KIND_CHANGED, LauncherSwitch
@@ -51,6 +52,8 @@ BUSY_TEXT = "a turn is running — send /stop first, then try again."
 MODE_USAGE_TEXT = "usage: /mode bypass|acceptEdits|default|plan"
 MODE_SET_TEXT = "🛡 mode set to {mode}"
 MODEL_SET_TEXT = "🧠 model set to {model}"
+EFFORT_SET_TEXT = "🎛 effort set to {effort}"
+EFFORT_USAGE_TEXT = "usage: /effort low|medium|high|xhigh|default"
 DEFAULT_MODEL = "default"
 CLEAR_WORD = "default"          # /model default clears the topic's model (any case)
 LIVE_SUFFIX = " — applied to the running turn"
@@ -60,6 +63,7 @@ NOT_A_DIRECTORY_TEXT = "not a directory: {path}"
 UNKNOWN_LAUNCHER_TEXT = 'unknown launcher "{name}". choose one of: {names} (or /launcher alone for buttons)'
 MODE_HELP = "show or set mode: bypass, acceptEdits, default, plan"
 MODEL_HELP = "set this topic model, or default"
+EFFORT_HELP = "set reasoning effort: low, medium, high, xhigh, default"
 LAUNCHER_HELP = "pick the launcher for this topic"
 CWD_HELP = "set the working directory for the next turn: buttons, /cwd <path>, or /cwd <folder name> to search"
 
@@ -81,9 +85,10 @@ class SettingsCommands:
         self._keep = keep  # None: no session is kept by this bridge, so no change waits for a card
 
     def register(self, registry: CommandRegistry) -> None:
-        """Adds /mode, /model, /launcher and /cwd to the registry."""
+        """Adds /mode, /model, /effort, /launcher and /cwd to the registry."""
         registry.register(Command("mode", MODE_HELP, self._mode))
         registry.register(Command("model", MODEL_HELP, self._model))
+        registry.register(Command("effort", EFFORT_HELP, self._effort))
         registry.register(Command("launcher", LAUNCHER_HELP, self._launcher))
         registry.register(Command("cwd", CWD_HELP, self._cwd))
 
@@ -178,6 +183,31 @@ class SettingsCommands:
         running = self._store_model(ctx.thread_id, model)
         suffix = self._live_suffix(running, caps.live_model)
         ctx.say(MODEL_SET_TEXT.format(model=model or DEFAULT_MODEL) + suffix)
+
+    # --- /effort
+
+    def _effort(self, ctx: CommandContext, args: str) -> None:
+        row = self._sessions.get(ctx.thread_id)
+        if row is None:
+            ctx.say(NO_SESSION_TEXT)
+            return
+        efforts = self._config.efforts()
+        if not args:
+            picker = effort_picker(ctx.thread_id, efforts, row.effort or None)
+            ctx.say_buttons(picker.text, picker.rows)
+            return
+        picked = args.strip().lower()
+        if picked not in efforts:
+            ctx.say(EFFORT_USAGE_TEXT)
+            return
+        stored = "" if picked == CLEAR_WORD else picked
+        if self._held(ctx, WHAT_EFFORT, applies(lambda: self._sessions.set_effort(ctx.thread_id, stored)),
+                      stored == row.effort):
+            return
+        self._sessions.set_effort(ctx.thread_id, stored)
+        running = self._live.running(ctx.thread_id) is not None
+        suffix = NEXT_MESSAGE_SUFFIX if running else ""
+        ctx.say(EFFORT_SET_TEXT.format(effort=stored or DEFAULT_MODEL) + suffix)
 
     # --- /launcher
 

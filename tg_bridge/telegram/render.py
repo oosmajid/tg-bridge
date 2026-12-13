@@ -16,7 +16,13 @@ _HEADER_RE = re.compile(r'^#{1,6}[ \t]+(.+?)[ \t]*$', re.M)
 _BOLD_RE = re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*')
 _ITALIC_STAR_RE = re.compile(r'(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])')
 _ITALIC_UNDER_RE = re.compile(r'(?<!\w)_(?=\S)([^_\n]+?)(?<=\S)_(?!\w)')
+_STRIKE_RE = re.compile(r'~~(?=\S)(.+?)(?<=\S)~~')
 _LINK_RE = re.compile(r'\[([^\]\n]+)\]\((https?://[^\s)"<>]+)\)')
+_FENCE_LANG_RE = re.compile(r'^[ \t]*`{3,}[ \t]*([A-Za-z0-9_+#.-]+)')
+_PERSIAN_CHAR_RE = re.compile(r'[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]')
+_LTR_ISOLATE_START = '\u2066'
+_ISOLATE_END = '\u2069'
+_RLM = '\u200f'
 _TABLE_SEP_RE = re.compile(r'^\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?$')  # the |---|:--:| row under a table header
 _CELL_TOKEN_RE = re.compile(r'(`+).*?(?<!`)\1(?!`)|\\\||\|')  # code spans and escaped pipes are skipped, a bare | splits
 
@@ -90,25 +96,137 @@ def _tables_outside_fences(text):
     return ''.join(p if i % 2 else _tables_as_lists(p) for i, p in enumerate(parts))
 
 
+def _format_heading(match):
+    inner = match.group(1)
+    # Strip markdown bold wrappers inside headings so <b> never nests unbalanced tags.
+    inner = _BOLD_RE.sub(r'\1', inner)
+    return f'<b>{inner}</b>'
+
+
 def _prose_html(seg):
-    """One stretch of prose (no fenced block) to HTML. Inline code is split out first, so nothing inside a code
-    span is formatted; links come last, so no other rule can touch a URL."""
-    seg = _HEADER_RE.sub(r'<b>\1</b>', seg)
+    """One stretch of prose (no fenced block) to HTML. Inline code is split out first, then links are protected
+    before bold/italic so underscores in URLs never become <i> tags."""
     out = []
     for i, piece in enumerate(_CODE_SPAN_RE.split(seg)):
         if i % 2:
             out.append(f'<code>{piece}</code>')
             continue
-        piece = _BOLD_RE.sub(r'<b>\1</b>', piece)
-        piece = _ITALIC_STAR_RE.sub(r'<i>\1</i>', piece)
-        piece = _ITALIC_UNDER_RE.sub(r'<i>\1</i>', piece)
-        out.append(_LINK_RE.sub(r'<a href="\2">\1</a>', piece))
+        links = []
+        def _stash_link(match):
+            links.append((match.group(1), match.group(2)))
+            return f'\x00L{len(links) - 1}\x00'
+        piece = _LINK_RE.sub(_stash_link, piece)
+        lines = []
+        for ln in piece.split('\n'):
+            if _HEADER_RE.match(ln):
+                lines.append(_HEADER_RE.sub(_format_heading, ln))
+            else:
+                ln = _BOLD_RE.sub(r'<b>\1</b>', ln)
+                ln = _ITALIC_STAR_RE.sub(r'<i>\1</i>', ln)
+                ln = _ITALIC_UNDER_RE.sub(r'<i>\1</i>', ln)
+                lines.append(ln)
+        piece = '\n'.join(lines)
+        for idx, (label, url) in enumerate(links):
+            label_html = _BOLD_RE.sub(r'<b>\1</b>', label)
+            piece = piece.replace(f'\x00L{idx}\x00', f'<a href="{url}">{label_html}</a>')
+        out.append(piece)
     return ''.join(out)
 
 
 def _fence_body(part):
     """The code inside one fenced block: its opening line (with the language) and its closing fence line removed."""
     return '\n'.join(part.split('\n')[1:-1])
+
+
+def _fence_lang(part):
+    first = part.partition('\n')[0]
+    match = _FENCE_LANG_RE.match(first)
+    return match.group(1) if match else ''
+
+
+def _apply_bidi_line(line):
+    """For lines containing Persian text, anchor paragraph direction to RTL and isolate inline <code>/<a> LTR spans."""
+    if not _PERSIAN_CHAR_RE.search(line):
+        return line
+    isolated = re.sub(
+        r'(<code>.*?</code>|<a href="[^"]+">.*?</a>)',
+        lambda m: f'{_LTR_ISOLATE_START}{m.group(1)}{_ISOLATE_END}',
+        line,
+    )
+    stripped = isolated.lstrip()
+    if stripped and not _PERSIAN_CHAR_RE.match(stripped[0]):
+        return _RLM + isolated
+    return isolated
+
+
+def _rich_prose_html(seg):
+    """Enhanced prose renderer supporting blockquotes, strikethrough, link protection, and Persian/RTL bidi isolates."""
+    lines = seg.split('\n')
+    out_lines = []
+    quote_buf = []
+
+    def _flush_quote():
+        if not quote_buf:
+            return
+        inner = '\n'.join(_apply_bidi_line(_prose_html_rich(ln)) for ln in quote_buf)
+        out_lines.append(f'<blockquote>{inner}</blockquote>')
+        quote_buf.clear()
+
+    for line in lines:
+        if line.startswith('&gt; ') or line == '&gt;':
+            quote_buf.append(line[5:] if line.startswith('&gt; ') else '')
+        else:
+            _flush_quote()
+            if re.fullmatch(r'[ \t]*([-*_]){3,}[ \t]*', line):
+                out_lines.append('──────────')
+            else:
+                out_lines.append(_apply_bidi_line(_prose_html_rich(line)))
+    _flush_quote()
+    return '\n'.join(out_lines)
+
+
+def _prose_html_rich(seg):
+    out = []
+    for i, piece in enumerate(_CODE_SPAN_RE.split(seg)):
+        if i % 2:
+            out.append(f'<code>{piece}</code>')
+            continue
+        links = []
+        def _stash(match):
+            links.append((match.group(1), match.group(2)))
+            return f'\x00L{len(links) - 1}\x00'
+        piece = _LINK_RE.sub(_stash, piece)
+        lines = []
+        for ln in piece.split('\n'):
+            if _HEADER_RE.match(ln):
+                lines.append(_HEADER_RE.sub(_format_heading, ln))
+            else:
+                ln = _BOLD_RE.sub(r'<b>\1</b>', ln)
+                ln = _STRIKE_RE.sub(r'<s>\1</s>', ln)
+                ln = _ITALIC_STAR_RE.sub(r'<i>\1</i>', ln)
+                ln = _ITALIC_UNDER_RE.sub(r'<i>\1</i>', ln)
+                lines.append(ln)
+        piece = '\n'.join(lines)
+        for idx, (label, url) in enumerate(links):
+            piece = piece.replace(f'\x00L{idx}\x00', f'<a href="{url}">{label}</a>')
+        out.append(piece)
+    return ''.join(out)
+
+
+def render_answer_html(text):
+    """Rich Telegram HTML for answers: syntax-highlighted code blocks, blockquotes, strikethrough, and Persian/RTL bidi."""
+    out = []
+    for i, part in enumerate(_FENCE_BLOCK_RE.split(html.escape(text or '', quote=False))):
+        if i % 2:
+            lang = _fence_lang(part)
+            body = _fence_body(part).strip(chr(10))
+            if lang:
+                out.append(f'<pre><code class="language-{lang}">{body}</code></pre>')
+            else:
+                out.append(f'<pre><code>{body}</code></pre>')
+        else:
+            out.append(_rich_prose_html(_tables_as_lists(part)))
+    return ''.join(out)
 
 
 def md_to_html(text):
@@ -135,10 +253,10 @@ def _md_units(text):
     return units
 
 
-def _fit(md, is_code):
+def _fit(md, is_code, render_fn=md_to_html):
     """md itself when its HTML fits one message; otherwise pieces cut at line boundaries (a code block is re-fenced
     for every piece, so each piece is a complete <pre> block)."""
-    if len(md_to_html(md)) <= ANSWER_CHUNK:
+    if len(render_fn(md)) <= ANSWER_CHUNK:
         return [md]
     head = md.partition('\n')[0] if is_code else ''
     if is_code:
@@ -150,7 +268,7 @@ def _fit(md, is_code):
         return f'{head}\n{body}\n```' if is_code else body
     pieces, cur = [], []
     for ln in lines:
-        if cur and len(md_to_html(wrap('\n'.join(cur + [ln])))) > ANSWER_CHUNK:
+        if cur and len(render_fn(wrap('\n'.join(cur + [ln])))) > ANSWER_CHUNK:
             pieces.append(wrap('\n'.join(cur)))
             cur = []
         cur.append(ln)
@@ -158,14 +276,15 @@ def _fit(md, is_code):
     return pieces
 
 
-def _answer_chunks(text):
+def _answer_chunks(text, max_messages=ANSWER_MAX_MESSAGES, *, rich=False):
     """The answer as markdown chunks that each fit one message, split only between units. None when it would
-    need more than ANSWER_MAX_MESSAGES messages, or a unit cannot fit at all."""
+    need more than max_messages messages, or a unit cannot fit at all."""
+    render_fn = render_answer_html if rich else md_to_html
     chunks, cur = [], ''
-    for md, is_code in _md_units(_tables_outside_fences(text)):  # tables become bullets before any cut, so no chunk gets a bare header-less row
-        for piece in _fit(md, is_code):
+    for md, is_code in _md_units(_tables_outside_fences(text)):
+        for piece in _fit(md, is_code, render_fn):
             cand = f'{cur}\n\n{piece}' if cur else piece
-            if len(md_to_html(cand)) <= ANSWER_CHUNK:
+            if len(render_fn(cand)) <= ANSWER_CHUNK:
                 cur = cand
                 continue
             if cur:
@@ -173,6 +292,7 @@ def _answer_chunks(text):
             cur = piece
     if cur:
         chunks.append(cur)
-    if len(chunks) > ANSWER_MAX_MESSAGES or any(len(md_to_html(c)) > ANSWER_CHUNK for c in chunks):
+    limit = max(1, max_messages)
+    if len(chunks) > limit or any(len(render_fn(c)) > ANSWER_CHUNK for c in chunks):
         return None
     return chunks

@@ -45,6 +45,7 @@ from tg_bridge.core.turn_text import NO_CONVERSATION, compose_reply, whole_secon
 from tg_bridge.core.view_recorder import ViewFactory, ViewRecorder
 from tg_bridge.feed.format import final_header
 from tg_bridge.logging_ import Logger
+from tg_bridge.store.artifacts import ArtifactRepo
 from tg_bridge.store.turns import TurnRepo
 
 GRACEFUL_SECONDS = 10.0  # after a normal end the CLI gets this long to exit on its own (input closed, no interrupt)
@@ -107,6 +108,7 @@ class TurnPlan:
     system_rules: str
     stored_uuid: str
     attach: AttachSpec | None = None  # set: the turn runs in that terminal session (nothing is spawned or kept)
+    effort: str | None = None         # reasoning effort override, or None for CLI default
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,7 @@ class _Attempt:
     started_wall: float
     started_mono: float
     terminal_busy: bool = False  # the attached terminal was not ready: refused, and the reply says so
+    changed_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -276,17 +279,20 @@ def finish_attempt(kit: TurnKit, session: AgentSession | None, live: LiveRegistr
         tail=tail,
         resume_failed=bool(result is not None and result.resume_failed) or NO_CONVERSATION in stderr,
         feed=kit.feed, started_wall=kit.started_wall, started_mono=kit.started_mono, terminal_busy=terminal_busy,
+        changed_files=kit.collector.changed_files,
     )
 
 
 class TurnCloser:
-    """Closes a turn: the reply, the feed summary and the turns row. One instance per TurnRunner."""
+    """Closes a turn: the reply, the feed summary, the turns row and the conversation artifact."""
 
-    def __init__(self, *, turns: TurnRepo, clock: Clock) -> None:
+    def __init__(self, *, turns: TurnRepo, clock: Clock, artifacts: ArtifactRepo | None = None) -> None:
         self._turns = turns
         self._clock = clock
+        self._artifacts = artifacts
 
-    def close(self, plan: TurnPlan, attempt: _Attempt, fresh: str, *, session_kept: bool = True) -> TurnReply:
+    def close(self, plan: TurnPlan, attempt: _Attempt, fresh: str, *, session_kept: bool = True,
+              session_id: str = "") -> TurnReply:
         if attempt.refused:
             return TurnReply(None, None, attempt.outcome, terminal_busy=attempt.terminal_busy)
         answer, err = compose_reply(
@@ -297,16 +303,27 @@ class TurnCloser:
         attempt.feed.finish(final_header(attempt.outcome.stored, result=attempt.result, usage=attempt.usage,
                                          tools=attempt.tools, wall=wall, limit_hit=whole_seconds(attempt.limit)))
         result, usage = attempt.result, attempt.usage
-        self._turns.insert(
+        turn_id = self._turns.insert(
             plan.thread_id, started=utc_stamp(attempt.started_wall), ended=utc_stamp(self._clock.now()),
             status=attempt.outcome.stored, subtype=result.subtype if result is not None else "",
             cost=usage.cost_usd if usage is not None else None,
             cost_known=usage.cost_known if usage is not None else True,
-            in_tok=usage.input_tokens if usage is not None else None,
+            in_tok=(usage.input_tokens + usage.cached_tokens) if usage is not None else None,
             out_tok=usage.output_tokens if usage is not None else None,
             num_turns=result.num_turns if result is not None else None,
+            tools=attempt.tools,
             duration_ms=result.duration_ms if result is not None else None,
             error=err, backend=plan.backend.name)
+        if self._artifacts is not None and (answer or attempt.changed_files):
+            self._artifacts.record_exchange(
+                plan.thread_id,
+                turn_id=turn_id,
+                backend=plan.backend.name,
+                prompt=plan.text,
+                answer=answer or "",
+                changed_files=attempt.changed_files,
+                session_id=session_id or plan.stored_uuid,
+            )
         if fresh:  # the user sees why this reply has no earlier context
             if err:
                 err = f"{fresh}\n{err}"

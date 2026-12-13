@@ -349,7 +349,7 @@ class ClaudeAndCodexPickersTests(PickerCase):
         codex = [spec for spec in self.launchers if spec.backend == "codex"]
         self.assertEqual([spec.name for spec in codex], ["gpt"])
         self.assertEqual(codex[0].command, "codex")
-        self.assertEqual(self.codex.models(self.config), ())
+        self.assertIn("default", self.codex.models(self.config))
         self.assertEqual(self.config.launcher_models("gpt"), ("gpt-6.1-sol",))
 
 

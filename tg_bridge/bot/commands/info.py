@@ -10,7 +10,7 @@ import math
 
 from tg_bridge.agents.registry import BackendRegistry, UnknownBackend
 from tg_bridge.bot.commands.base import Command, CommandContext, CommandRegistry
-from tg_bridge.config import Config
+from tg_bridge.config import Config, LauncherError
 from tg_bridge.bot.pickers import ButtonRows, rules_picker, status_rows
 from tg_bridge.core import terminal_claim
 from tg_bridge.core.linger import LingerStatus
@@ -64,21 +64,40 @@ def launcher_state(config: Config, row: SessionRecord | None, topic: str) -> tup
     if pick and pick in choices:
         return pick, choices[pick]
     cmd = str(config.topic(topic).get("launcher") or "") or (row.launcher if row else "")
-    return next((name for name, value in choices.items() if value == cmd), None), cmd
+    exact = next((name for name, value in choices.items() if value == cmd), None)
+    if exact is not None:
+        return exact, cmd
+    if cmd in choices:
+        return cmd, choices[cmd]
+    return None, cmd
+
+
+def _resolve_initial_backend(config: Config, backends: BackendRegistry, topic: str) -> str:
+    configured = str(config.topic(topic).get("launcher") or "")
+    if configured:
+        try:
+            spec = config.resolve_launcher("", configured, "")
+            return backends.for_launcher(spec).name
+        except (LauncherError, UnknownBackend):
+            pass
+    return DEFAULT_BACKEND
 
 
 def _status(ctx: CommandContext, args: str) -> None:
     deps = ctx.deps
     row = deps.sessions.get(ctx.thread_id)
     running = deps.live.running(ctx.thread_id)
-    backend = topic_backend(deps.config, deps.backends, row, ctx.topic).name if row else DEFAULT_BACKEND
+    backend = (topic_backend(deps.config, deps.backends, row, ctx.topic).name
+               if row else _resolve_initial_backend(deps.config, deps.backends, ctx.topic))
     mode = (row.mode if row else "") or deps.config.default_mode()
     model = (row.model if row else "") or "default"
+    effort = (row.effort if row else "") or "default"
     cwd = row.cwd if row else ""
     uuid = row.uuid if row else ""
     cur, cmd = launcher_state(deps.config, row, ctx.topic)
     launcher_line = f"launcher: {cur} ({cmd})" if cur else f"launcher: {cmd or 'none'}"
-    lines = [f"topic: {ctx.topic}", f"backend: {backend}", f"mode: {mode}", f"model: {model}", launcher_line,
+    lines = [f"topic: {ctx.topic}", f"backend: {backend}", f"mode: {mode}", f"model: {model}",
+             f"effort: {effort}", launcher_line,
              f"cwd: {cwd}", f"session: {uuid or 'none yet (the next message starts one)'}"]
     hint = _resume_hint(deps.backends, backend, uuid, cwd) if uuid else ""
     if hint:
@@ -212,9 +231,13 @@ def _forget(ctx: CommandContext, args: str) -> None:
 
 def _help(ctx: CommandContext, args: str) -> None:
     lines = ["Bridge commands:"] + [f"/{word} — {text}" for word, text in ctx.registry.bridge_commands()]
-    claude_commands = _stored_slash_commands(ctx)
-    if claude_commands:
-        lines += ["", "Claude commands (sent to Claude as text):"] + [f"/{name}" for name in claude_commands]
+    row = ctx.deps.sessions.get(ctx.thread_id)
+    backend = (topic_backend(ctx.deps.config, ctx.deps.backends, row, ctx.topic).name
+               if row else _resolve_initial_backend(ctx.deps.config, ctx.deps.backends, ctx.topic))
+    if backend == DEFAULT_BACKEND:
+        claude_commands = _stored_slash_commands(ctx)
+        if claude_commands:
+            lines += ["", "Claude commands (sent to Claude as text):"] + [f"/{name}" for name in claude_commands]
     ctx.say("\n".join(lines))
 
 

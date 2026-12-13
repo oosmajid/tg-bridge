@@ -88,6 +88,8 @@ def status_text(ev: StatusEvent) -> str | None:
     if ev.kind == "stream_cut":
         attempt = UNKNOWN if ev.attempt is None else str(ev.attempt)
         return f"📡 stream cut, retrying {attempt}"
+    if ev.kind == "warning" and ev.detail:
+        return f"⚠️ {short(ev.detail, 120)}"
     return None
 
 

@@ -25,6 +25,7 @@ from tg_bridge.bot.commands.info import launcher_state
 from tg_bridge.bot.commands.session import SessionCommands
 from tg_bridge.bot.keep_guard import (
     KEEP_TOAST_TEXT,
+    WHAT_EFFORT,
     WHAT_FOLDER,
     WHAT_LAUNCHER,
     WHAT_MODE,
@@ -36,12 +37,14 @@ from tg_bridge.bot.keep_guard import (
 )
 from tg_bridge.bot.live_actions import apply_model, spawn
 from tg_bridge.bot.pickers import (
+    KIND_EFFORT,
     KIND_LAUNCHER,
     KIND_MODE,
     KIND_MODEL,
     KIND_RESUME,
     KIND_RULE_ALL,
     KIND_RULE_DELETE,
+    effort_picker,
     launcher_picker,
     mode_picker,
     model_picker,
@@ -62,6 +65,7 @@ NO_SESSION_TEXT = "no session in this topic"
 NOT_IN_LIST_TEXT = "not in the list anymore"
 MODEL_SET_TEXT = "🧠 model set to {model}"
 MODE_SET_TEXT = "🛡 mode set to {mode}"
+EFFORT_SET_TEXT = "🎛 effort set to {effort}"
 DEFAULT_MODEL = "default"
 MODE_TAP_BY = "mode button"          # who the permission service names when it allows open cards on bypass
 RULE_REMOVED_TEXT = "🗑 rule removed"
@@ -89,9 +93,10 @@ class PickerTaps:
         self._keep = keep  # None: no change waits for a confirm card (section 5 D1)
 
     def register(self, router: CallbackRouter) -> None:
-        """Adds the picker kinds to the router: model, mode, launcher, resume, rules (one and all), and the three folder kinds."""
+        """Adds the picker kinds to the router: model, mode, effort, launcher, resume, rules and folders."""
         router.on_picker(KIND_MODEL, self._model)
         router.on_picker(KIND_MODE, self._mode)
+        router.on_picker(KIND_EFFORT, self._effort)
         router.on_picker(KIND_LAUNCHER, self._launcher)
         router.on_picker(KIND_RESUME, self._resume)
         router.on_picker(KIND_RULE_DELETE, self._rule)
@@ -194,6 +199,24 @@ class PickerTaps:
         caps = topic_capabilities(self._config, self._backends, row, row.name)
         picker = mode_picker(thread, modes, key, caps.live_mode)
         tap.toast(MODE_SET_TEXT.format(mode=key))
+        tap.edit(picker.text, picker.rows)
+
+    def _effort(self, tap: Tap) -> None:
+        thread, arg = self._thread(tap), tap.args[2].lower()
+        row = self._row(tap, thread)
+        if row is None:
+            return
+        efforts = self._config.efforts()
+        if arg not in efforts:
+            tap.toast(NOT_IN_LIST_TEXT)
+            return
+        stored = "" if arg == DEFAULT_MODEL else arg
+        if self._held(tap, thread, WHAT_EFFORT, applies(lambda: self._sessions.set_effort(thread, stored)),
+                      stored == row.effort):
+            return
+        self._sessions.set_effort(thread, stored)
+        picker = effort_picker(thread, efforts, stored or None)
+        tap.toast(EFFORT_SET_TEXT.format(effort=stored or DEFAULT_MODEL))
         tap.edit(picker.text, picker.rows)
 
     # --- /launcher and /resume

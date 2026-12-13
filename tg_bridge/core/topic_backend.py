@@ -48,8 +48,14 @@ def topic_capabilities(config: Config, backends: BackendRegistry, row: SessionRe
 def topic_models(config: Config, backends: BackendRegistry, row: SessionRecord,
                  topic: str) -> tuple[AgentBackend, tuple[str, ...]]:
     """(backend, models) for the /model picker and its tap: the models of the topic's launcher when its config lists
-    them (agent_launchers 'models'), else the backend's own list. The tap checks its name against the same tuple."""
+    them (agent_launchers 'models'), else cached live discovery if supported, else the backend's static list."""
     backend = topic_backend(config, backends, row, topic)
     spec = topic_launcher(config, row, topic)
     listed = config.launcher_models(spec.name) if spec is not None else None
-    return backend, (listed if listed is not None else tuple(backend.models(config)))
+    if listed is not None:
+        return backend, listed
+    if spec is not None and hasattr(backend, "discover_models"):
+        discovered = tuple(backend.discover_models(spec.argv))
+        if discovered:
+            return backend, discovered
+    return backend, tuple(backend.models(config))

@@ -10,14 +10,15 @@ Exception texts never contain the request URL, so the bot token cannot reach the
 """
 
 import json
-import os
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
 from tg_bridge.clock import Clock
 from tg_bridge.logging_ import Logger
 from tg_bridge.paths import Paths
+from tg_bridge.telegram.policy import assert_chat_allowed
 from tg_bridge.telegram.proxy import OpenerCache
 from tg_bridge.telegram.ratelimit import RateGate
 
@@ -99,6 +100,8 @@ class HttpTelegramClient:
         rate: RateGate,
         openers: OpenerCache,
         api_base: str = API_BASE,
+        *,
+        allowed_chat: Callable[[], str | None] | None = None,
     ) -> None:
         self._paths = paths
         self._clock = clock
@@ -106,11 +109,12 @@ class HttpTelegramClient:
         self._rate = rate
         self._openers = openers
         self._api_base = api_base.rstrip("/")
+        self._allowed_chat = allowed_chat
 
     def call(self, method: str, feed: bool = False, **params: Any) -> Any:
-        allowed_chat = os.environ.get("TG_ALLOWED_CHAT_ID")
-        if allowed_chat and "chat_id" in params and str(params["chat_id"]) != allowed_chat:
-            raise ValueError("tg-bridge is restricted to its configured group")
+        if "chat_id" in params:
+            cb = getattr(self, "_allowed_chat", None)
+            assert_chat_allowed(params["chat_id"], allowed_chat=cb() if cb is not None else None)
         token = self._read_token()
         url = f"{self._api_base}/bot{token}/{method}"
         data = urllib.parse.urlencode(params).encode() if params else None

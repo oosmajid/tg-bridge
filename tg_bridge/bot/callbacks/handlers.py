@@ -294,8 +294,9 @@ class StatusTaps:
         if opened is None:
             return
         thread, row = opened
+        busy = self._deps.live.running(thread) is not None
         self._registry.dispatch(self._deps, tap.chat_id, thread, row.name, "/new")
-        tap.toast(NEW_TOAST)
+        tap.toast("⏹ turn is running" if busy else NEW_TOAST)
 
     def _cost(self, tap: Tap) -> None:
         opened = self._open(tap)
@@ -324,7 +325,10 @@ class StatusTaps:
         _, models = topic_models(self._deps.config, self._deps.backends, row, row.name)
         caps = topic_capabilities(self._deps.config, self._deps.backends, row, row.name)
         picker = model_picker(thread, models, row.model or None, caps.live_model)
-        tap.send_buttons(thread, picker.text, picker.rows)
+        if picker.rows:
+            tap.send_buttons(thread, picker.text, picker.rows)
+        else:
+            tap.send_text(thread, picker.text)
         tap.toast(MODEL_TOAST)
 
     def _launcher(self, tap: Tap) -> None:

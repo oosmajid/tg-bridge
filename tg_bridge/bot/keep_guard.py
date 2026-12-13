@@ -53,6 +53,7 @@ SAME_SESSION_TEXT = "↩️ session {sid} — already the current session, nothi
 KEEP_TOAST_TEXT = "a background task is running — confirm first"
 WHAT_MODE = "mode"
 WHAT_MODEL = "model"
+WHAT_EFFORT = "effort"
 WHAT_LAUNCHER = "launcher"
 WHAT_FOLDER = "folder"
 WHAT_SESSION = "session"

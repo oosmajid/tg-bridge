@@ -46,6 +46,9 @@ class TapReplies:
     def send_buttons(self, chat_id: int | str, thread: int, text: str, rows: list[list[Any]]) -> None:
         self._out.submit(self._messenger.send_buttons, chat_id, thread, text, rows)
 
+    def send_text(self, chat_id: int | str, thread: int, text: str) -> None:
+        self._out.submit(self._messenger.send_text, chat_id, thread, text)
+
 
 @dataclass(frozen=True)
 class Tap:
@@ -78,6 +81,12 @@ class Tap:
         if self.chat_id is None:
             return
         self.replies.send_buttons(self.chat_id, thread, text, rows)
+
+    def send_text(self, thread: int, text: str) -> None:
+        """A plain message in the topic thread, in the chat the tap came from."""
+        if self.chat_id is None:
+            return
+        self.replies.send_text(self.chat_id, thread, text)
 
 
 TapHandler = Callable[[Tap], None]

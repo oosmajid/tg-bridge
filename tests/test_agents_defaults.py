@@ -14,7 +14,7 @@ from tg_bridge.agents.defaults import (
     title_launcher_from_env,
 )
 from tg_bridge.agents.registry import UnknownBackend
-from tg_bridge.config import BACKEND_CLAUDE, BACKEND_CODEX, Config, LauncherSpec
+from tg_bridge.config import BACKEND_AGY, BACKEND_CLAUDE, BACKEND_CODEX, Config, LauncherSpec
 from tg_bridge.logging_ import Logger
 
 
@@ -27,7 +27,7 @@ class DefaultRegistryTests(unittest.TestCase):
 
     def test_claude_and_codex_are_registered(self) -> None:
         registry = build_default_registry(self.config, self.logger, self.clock)
-        self.assertEqual(registry.names(), (BACKEND_CLAUDE, BACKEND_CODEX))
+        self.assertEqual(registry.names(), (BACKEND_CLAUDE, BACKEND_CODEX, BACKEND_AGY))
         self.assertIsInstance(registry.get(BACKEND_CLAUDE), ClaudeBackend)
         self.assertIsInstance(registry.get(BACKEND_CODEX), CodexBackend)
 

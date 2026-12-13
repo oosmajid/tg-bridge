@@ -10,7 +10,7 @@ text; the InboxService decides what to do with it.
 """
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -20,6 +20,7 @@ from tg_bridge.store.db import Database
 
 INBOX_RETENTION = timedelta(days=7)
 STATE_PENDING = "pending"
+STATE_CLAIMED = "claimed"
 STATE_DONE = "done"
 
 
@@ -104,9 +105,49 @@ class InboxRepo:
         """Puts a row back to pending, so the next start replays it (a deferred message)."""
         self._db.execute("UPDATE inbox_queue SET state=? WHERE update_id=?", (STATE_PENDING, update_id))
 
+    def claim_many(self, update_ids: Iterable[int]) -> None:
+        """Marks several updates as claimed (in-flight waiting for a slot/turn) in one transaction."""
+        self._set_states(STATE_CLAIMED, update_ids)
+
+    def reclaim_orphans(self, active_threads: Collection[int]) -> int:
+        """Start-up recovery for claimed rows left by a crash. Rows whose thread has an active turn marker are
+        finalized as done (recover() tells the topic); rows whose thread never reached active are returned to pending
+        so replay_inbox() replays them safely. Returns how many rows were moved back to pending."""
+        rows = self._db.query("SELECT update_id, thread_id FROM inbox_queue WHERE state=?", (STATE_CLAIMED,))
+        if not rows:
+            return 0
+        active = set(active_threads)
+        to_pending: list[int] = []
+        to_done: list[int] = []
+        for row in rows:
+            uid = int(row["update_id"])
+            tid = row["thread_id"]
+            if tid is not None and int(tid) in active:
+                to_done.append(uid)
+            else:
+                to_pending.append(uid)
+        with self._db.tx() as conn:
+            if to_done:
+                conn.executemany("UPDATE inbox_queue SET state=? WHERE update_id=?",
+                                 [(STATE_DONE, uid) for uid in to_done])
+            if to_pending:
+                conn.executemany("UPDATE inbox_queue SET state=? WHERE update_id=?",
+                                 [(STATE_PENDING, uid) for uid in to_pending])
+        return len(to_pending)
+
     def done_many(self, update_ids: Iterable[int]) -> None:
         """Marks several updates as finished in one transaction: every row of the batch changes, or none does."""
         self._set_states(STATE_DONE, update_ids)
+
+    def complete_with_active(self, update_ids: Iterable[int], active_key: str, active_value: str) -> None:
+        """Atomically marks a batch done and writes its active:<thread> marker in one transaction so a crash can
+        neither lose the message nor fail to report a restart notice."""
+        ids = list(update_ids)
+        with self._db.tx() as conn:
+            if ids:
+                conn.executemany("UPDATE inbox_queue SET state=? WHERE update_id=?",
+                                 [(STATE_DONE, update_id) for update_id in ids])
+            conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES(?, ?)", (active_key, active_value))
 
     def mark_pending_many(self, update_ids: Iterable[int]) -> None:
         """Puts several rows back to pending in one transaction (a batch replays as a whole)."""

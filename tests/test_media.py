@@ -458,7 +458,7 @@ class VoiceTests(_MediaCase):
         self.serve(VOICE_PATH, VOICE_BYTES)
         self.transcriber.text = "remind me at five"
         outcome = self.media.fetch(voice_message(), "please", native_images=False)
-        self.assertEqual(outcome, MediaOutcome(text="remind me at five please"))
+        self.assertEqual(outcome, MediaOutcome(text="remind me at five please", from_voice=True))
         self.assertEqual(self.topic_texts(), ["🎙 remind me at five"])
         self.assertEqual(len(self.transcriber.paths), 1)
         with open(self.transcriber.paths[0], "rb") as f:
@@ -470,13 +470,13 @@ class VoiceTests(_MediaCase):
         self.serve(VOICE_PATH, VOICE_BYTES)
         self.transcriber.text = "hello there"
         outcome = self.media.fetch(voice_message(), "", native_images=False)
-        self.assertEqual(outcome, MediaOutcome(text="hello there"))
+        self.assertEqual(outcome, MediaOutcome(text="hello there", from_voice=True))
 
     def test_audio_file_is_handled_like_a_voice_note(self) -> None:
         self.serve(VOICE_PATH, VOICE_BYTES)
         self.transcriber.text = "from an audio file"
         outcome = self.media.fetch(voice_message("audio"), "", native_images=False)
-        self.assertEqual(outcome, MediaOutcome(text="from an audio file"))
+        self.assertEqual(outcome, MediaOutcome(text="from an audio file", from_voice=True))
 
     def test_echo_is_capped_at_600_characters(self) -> None:
         self.serve(VOICE_PATH, VOICE_BYTES)
@@ -507,7 +507,7 @@ class VoiceTests(_MediaCase):
         self.transcriber.error = TranscriptionFailed("timed out")
         self.transcriber.fails = 2
         outcome = self.media.fetch(voice_message(), "", native_images=False)
-        self.assertEqual(outcome, MediaOutcome(text="second time lucky"))
+        self.assertEqual(outcome, MediaOutcome(text="second time lucky", from_voice=True))
         self.assertEqual(self.topic_texts(), ["🎙 second time lucky"])
         self.assertEqual(len(self.transcriber.paths), 3)
 
@@ -525,7 +525,7 @@ class VoiceTests(_MediaCase):
         self.serve(VOICE_PATH, VOICE_BYTES)
         self.transcriber.text = "hello"
         self.telegram.fail_next("getFile", 502, description="Bad Gateway")
-        self.assertEqual(self.media.fetch(voice_message(), "", native_images=False), MediaOutcome(text="hello"))
+        self.assertEqual(self.media.fetch(voice_message(), "", native_images=False), MediaOutcome(text="hello", from_voice=True))
         self.assertEqual(self.topic_texts(), ["🎙 hello"])
 
     def test_missing_soniox_key_tells_topic_and_keeps_the_download(self) -> None:
@@ -632,7 +632,7 @@ class SonioxTests(_MediaCase):
         self.script_happy_path("completed")
         service = self._service(self.soniox)
         outcome = service.fetch(voice_message(), "later", native_images=False)
-        self.assertEqual(outcome, MediaOutcome(text="Hello world later"))
+        self.assertEqual(outcome, MediaOutcome(text="Hello world later", from_voice=True))
         self.assertEqual(self.topic_texts(), ["🎙 Hello world"])
 
 

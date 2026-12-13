@@ -189,10 +189,10 @@ def run_daemon(paths: Paths) -> None:
 
 
 def _serve(app: App) -> None:
-    """The daemon's start-up order of the live cmd_daemon: handlers, command menu, recovery, replay, then the poll loop."""
+    """The daemon's start-up order: handlers, local recovery and replay first (non-blocking behind a local proxy),
+    then background probes and the poll loop (which syncs setMyCommands and bot identity once Telegram is reachable)."""
     app.logger.log(DAEMON_START_LOG)
     install_stop_handlers(app.logger)
-    app.lifecycle.register_commands()  # after the handlers: a stop during this network call still shuts down cleanly
     app.lifecycle.recover()
     app.inbox.replay_inbox()
     app.probe.start()  # the deleted-topic probe: its first round is 60 s later, on its own daemon thread

@@ -86,6 +86,8 @@ def build_args(spec: SessionSpec) -> list[str]:
         args += ["--session-id", spec.new_id]
     if spec.model:
         args += ["--model", spec.model]
+    if spec.effort:
+        args += ["--effort", spec.effort]
     if spec.memory_dir:
         args += ["--settings", with_memory("", spec.memory_dir)]
     return args

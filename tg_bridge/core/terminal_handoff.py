@@ -53,7 +53,9 @@ def adopt_ended(view_dir: str, plan: TurnPlan, *, sessions: SessionRepo, history
         logger.log(f"terminal session {ended.uuid} not adopted: it ran under {ended.config_dir}, "
                    f"the topic's launcher uses {plan.launcher.config_dir}")
         return plan
-    sessions.set_uuid(plan.thread_id, ended.uuid)
+    if not sessions.set_uuid(plan.thread_id, ended.uuid, expected_backend=plan.launcher.backend):
+        logger.log(f"terminal session {ended.uuid} not adopted: topic backend changed")
+        return plan
     history.adopt_session(plan.thread_id, ended.uuid, plan.launcher.command, plan.cwd, plan.backend.name)
     if moved:
         logger.log(

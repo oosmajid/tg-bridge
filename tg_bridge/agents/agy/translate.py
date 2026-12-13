@@ -44,6 +44,7 @@ class AgyTranslator:
     def __init__(self, cwd: str | None = None, *, expected_id: str | None = None) -> None:
         self._cwd = cwd
         self._expected_id = expected_id
+        self._session_emitted: str | None = None
         self._text_buffers: dict[int, list[str]] = {}
         self._announced_tools: set[str] = set()
         self._ended_tools: set[str] = set()
@@ -82,6 +83,7 @@ class AgyTranslator:
             cwd=_text_or_none(info.get("cwd")),
             resumed=resumed,
         ))
+        self._session_emitted = sid
         return out
 
     def _step_update(self, event: dict[str, Any]) -> list[AgentEvent]:
@@ -183,6 +185,17 @@ class AgyTranslator:
 
         duration_ms = self._turn_duration_ms(res)
         usage = self._turn_usage(res)
+        out: list[AgentEvent] = []
+        sid = _text_or_none(res.get("conversation_id")) or _text_or_none(event.get("conversation_id"))
+        if sid and sid != self._session_emitted:
+            resumed = bool(self._expected_id and sid == self._expected_id)
+            if self._expected_id and sid != self._expected_id:
+                out.append(StatusEvent(
+                    kind="warning",
+                    detail=f"earlier conversation {self._expected_id} was not found; started {sid}",
+                ))
+            out.append(SessionStarted(session_id=sid, resumed=resumed))
+            self._session_emitted = sid
         turn = TurnResult(
             status=status,
             answer=answer,
@@ -192,7 +205,8 @@ class AgyTranslator:
             error=error,
         )
         self._reset_turn()
-        return [usage, turn]
+        out.extend((usage, turn))
+        return out
 
     def _turn_duration_ms(self, res: dict[str, Any]) -> int | None:
         if self._step_durations:

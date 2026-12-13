@@ -16,6 +16,7 @@ that points at a wrong group, and the removals are logged as not made. stop() en
 """
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from tg_bridge.clock import Clock
@@ -57,7 +58,8 @@ class TopicProbe:
 
     def __init__(self, *, sessions: SessionRepo, kv: KvRepo, live: LiveRegistry, linger: LingerService,
                  remover: TopicRemover, client: TelegramClient, group_key: str, view_dir: str, logger: Logger,
-                 clock: Clock, interval: float, first_seconds: float = FIRST_PROBE_SECONDS) -> None:
+                 clock: Clock, interval: float, first_seconds: float = FIRST_PROBE_SECONDS,
+                 is_offline: Callable[[], bool] | None = None, confirm_rounds: int = 1) -> None:
         self._sessions = sessions
         self._kv = kv
         self._live = live
@@ -70,6 +72,9 @@ class TopicProbe:
         self._clock = clock
         self._interval = interval
         self._first = first_seconds
+        self._is_offline = is_offline
+        self._confirm_rounds = max(1, confirm_rounds)
+        self._gone_streaks: dict[int, int] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._success_logged = False  # the unexpected-success line is logged once
@@ -92,8 +97,10 @@ class TopicProbe:
             self._thread.join(STOP_JOIN_SECONDS)
 
     def run_once(self) -> None:
-        """One round over the sessions table. Nothing is removed when shutdown stops the round, or when most of the
-        topics look deleted at once (a wrong group: see _remove_gone). The removals come after the whole scan."""
+        """One round over the sessions table. Nothing is removed when shutdown stops the round, Telegram is offline,
+        or most of the topics look deleted at once (a wrong group: see _remove_gone). The removals come after the whole scan."""
+        if self._is_offline is not None and self._is_offline():
+            return
         group = self._kv.get(self._group_key)
         if not group:
             return
@@ -137,14 +144,24 @@ class TopicProbe:
         return True
 
     def _remove_gone(self, found: "_Round") -> None:
-        """Removes the topics found deleted. When at least MASS_GONE_MIN topics are gone and they are more than half of
-        the topics that answered, the group is probably not the bridge's group: nothing is removed, and that is logged."""
+        """Removes the topics found deleted after confirm_rounds consecutive confirmations. When at least MASS_GONE_MIN
+        topics are gone and they are more than half of the topics that answered, the group is probably not the bridge's
+        group: nothing is removed, and that is logged."""
+        gone_ids = {thread for thread, _ in found.gone}
+        for stale in list(self._gone_streaks):
+            if stale not in gone_ids:
+                del self._gone_streaks[stale]
         if not found.gone:
             return
         if len(found.gone) >= MASS_GONE_MIN and 2 * len(found.gone) > found.answered:
             self._logger.log(MASS_GONE_LOG.format(gone=len(found.gone), probed=found.answered))
             return
         for thread, name in found.gone:
+            count = self._gone_streaks.get(thread, 0) + 1
+            if count < self._confirm_rounds:
+                self._gone_streaks[thread] = count
+                continue
+            self._gone_streaks.pop(thread, None)
             self._logger.log(DELETED_LOG.format(thread=thread, name=name))
             self._remover.remove(thread, delete_in_telegram=False)
 

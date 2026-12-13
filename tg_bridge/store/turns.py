@@ -60,6 +60,7 @@ class TurnRepo:
         in_tok: int | None = None,
         out_tok: int | None = None,
         num_turns: int | None = None,
+        tools: int | None = None,
         duration_ms: int | None = None,
         error: str | None = None,
         backend: str = DEFAULT_BACKEND,
@@ -72,9 +73,9 @@ class TurnRepo:
         with self._db.tx() as conn:
             cursor = conn.execute(
                 "INSERT INTO turns(thread_id, started, ended, status, subtype, cost, cost_known, in_tok, out_tok, "
-                "num_turns, duration_ms, error, backend) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "num_turns, tools, duration_ms, error, backend) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (thread_id, started, ended, status, subtype, cost, 1 if cost_known else 0, in_tok, out_tok,
-                 num_turns, duration_ms, error, backend),
+                 num_turns, tools, duration_ms, error, backend),
             )
             conn.execute("UPDATE sessions SET last_active=? WHERE thread_id=?", (ended, thread_id))
             return int(cursor.lastrowid or 0)

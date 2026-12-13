@@ -43,7 +43,7 @@ from tg_bridge.core.live import LiveRegistry
 from tg_bridge.core.media import PHOTO_NOTE
 from tg_bridge.core.permissions import BYPASS_MODE, PermissionService, TurnBinding
 from tg_bridge.core.session_router import Attach, SessionRouter
-from tg_bridge.core.topic_key import TopicKey, topic_cwd, topic_launcher, topic_mode, topic_model
+from tg_bridge.core.topic_key import TopicKey, topic_cwd, topic_effort, topic_launcher, topic_mode, topic_model
 from tg_bridge.core.turn_kit import (
     FeedFactory,
     TurnCloser,
@@ -70,6 +70,7 @@ from tg_bridge.core.turn_text import (
 from tg_bridge.core.view_recorder import ViewFactory
 from tg_bridge.logging_ import Logger
 from tg_bridge.paths import topic_memory
+from tg_bridge.store.artifacts import ArtifactRepo
 from tg_bridge.store.kv import KvRepo
 from tg_bridge.store.rules import RuleRepo
 from tg_bridge.store.sessions import HistoryRepo, SessionRepo
@@ -100,6 +101,7 @@ class TurnRunner:
         views: ViewFactory | None = None, view_dir: str = "", linger: LingerService | None = None,
         memory_dir: str = "",
         note: Callable[[], str] | None = None,
+        artifacts: ArtifactRepo | None = None,
     ) -> None:
         self._note = note  # text added to every user turn's message (driving mode asks for a spoken line)
         self._config = config
@@ -123,7 +125,7 @@ class TurnRunner:
         self._view_dir = view_dir
         self._linger = linger  # None: no session is kept after a turn (linger off), as before
         self._memory_dir = memory_dir  # the root of the topics' auto-memory folders; '' = Claude Code's default
-        self._closer = TurnCloser(turns=turns, clock=clock)
+        self._closer = TurnCloser(turns=turns, clock=clock, artifacts=artifacts)
 
     def run(self, *, thread_id: int, chat_id: int, topic: str, text: str, sender: str,
             slot: SlotLike | None = None, images: tuple[str, ...] = (), attach: AttachSpec | None = None) -> TurnReply:
@@ -162,7 +164,7 @@ class TurnRunner:
             except Exception:  # raised before _attempt's own try (the kit, the wait registration): release the claim
                 self._release_claimed(held)
                 raise
-            return self._closer.close(plan, attempt, "")
+            return self._closer.close(plan, attempt, "", session_id=held.recorder.known)
         recorder = SessionRecorder(sessions=self._sessions, history=self._history, kv=self._kv,
                                    thread_id=thread_id, text=text, cwd=plan.cwd,
                                    launcher=plan.launcher.command, backend=plan.backend.name,
@@ -182,7 +184,7 @@ class TurnRunner:
             self._logger.log(f"resume {uid} not found — restarting as new session "
                              + ("with same id" if preassigned else "as a new thread"))
             attempt = self._attempt(plan, recorder, None, uid if preassigned else None, slot)
-        return self._closer.close(plan, attempt, fresh)
+        return self._closer.close(plan, attempt, fresh, session_id=recorder.known)
 
     def _plan(self, thread_id: int, chat_id: int, topic: str, text: str, sender: str,
               images: tuple[str, ...]) -> TurnPlan:
@@ -192,6 +194,16 @@ class TurnRunner:
         cfgt = self._config.topic(topic)
         launcher = topic_launcher(self._config, row, topic)
         backend = self._registry.for_launcher(launcher)
+        stored_uuid = row.uuid
+        model = topic_model(row)
+        if row.backend and row.backend != launcher.backend:
+            # Config changed this topic's backend behind the scenes: never send another backend's uuid/model.
+            if stored_uuid or model:
+                self._logger.log(f"thread {thread_id}: backend changed {row.backend}->{launcher.backend}, resetting session")
+                self._sessions.reset_for_backend(thread_id, launcher.backend)
+                stored_uuid, model = "", None
+            else:
+                self._sessions.set_backend(thread_id, launcher.backend)
         mode = topic_mode(self._config, row)
         allow: tuple[str, ...] = ()
         if mode != BYPASS_MODE:  # bypass ignores the allow list, as the live file does
@@ -210,9 +222,10 @@ class TurnRunner:
         return TurnPlan(
             thread_id=thread_id, chat_id=chat_id, topic=topic, text=text, images=tuple(images),
             launcher=launcher, backend=backend,
-            cwd=topic_cwd(self._config, row, topic), mode=mode, model=topic_model(row),
+            cwd=topic_cwd(self._config, row, topic), mode=mode, model=model,
             allow_rules=allow, deny_tools=(KILL_SWITCH_TOOL, *(str(tool) for tool in denied)),
-            system_rules=format_rules(topic, sender), stored_uuid=row.uuid,
+            system_rules=format_rules(topic, sender), stored_uuid=stored_uuid,
+            effort=topic_effort(row),
         )
 
     def _run_attached(self, plan: TurnPlan, attach: AttachSpec, slot: SlotLike | None) -> TurnReply:
@@ -232,7 +245,7 @@ class TurnRunner:
         if not attempt.refused and recorder.known not in ("", attach.uuid):  # the turn moved to another transcript
             terminal_handoff.move_claim(self._view_dir, plan.thread_id, attach.pid, recorder.known, self._logger,
                                         expected=attach.uuid)
-        return self._closer.close(plan, attempt, "")
+        return self._closer.close(plan, attempt, "", session_id=recorder.known)
 
     def _relaunch_fresh(self, attempt: _Attempt) -> bool:
         """True when the stored session was not found and nothing else ended the turn (cap, stop tap)."""
@@ -250,7 +263,7 @@ class TurnRunner:
         if self._linger is None:
             return None
         key = TopicKey(launcher_name=plan.launcher.name, launcher_command=plan.launcher.command, cwd=plan.cwd,
-                       mode=plan.mode, model=plan.model)
+                       mode=plan.mode, model=plan.model, effort=plan.effort)
         return self._linger.claim(plan.thread_id, key)
 
     def _release_claimed(self, held: HeldSession) -> None:
@@ -308,8 +321,11 @@ class TurnRunner:
                 session = plan.backend.open_session(self._spec(plan, resume_id, new_id, kit.digest), router)
                 self._permissions.attach(kit.binding, session)
             registered = self._live.begin_turn(thread, session, kit.feed)
+            cur = self._sessions.get(thread) if registered else None
             if not registered:
                 refused = True  # a shutdown began: the spawn (or the held turn) is refused
+            elif cur is not None and cur.backend and cur.backend != plan.launcher.backend:
+                launch_err = "launcher changed before turn started"
             elif held is None:
                 refused, launch_err = self._drive(plan, kit.turn, kit.binding, session, kit.feed, kit.done, after)
             else:
@@ -419,6 +435,7 @@ class TurnRunner:
             allow_rules=plan.allow_rules, deny_tools=plan.deny_tools, system_rules=system_rules,
             env=dict(self._base_env, TZ=TIMEZONE), errfile_dir=self._errfile_dir, view_dir=self._view_dir,
             tui_size=self._config.tui_size(), attach=plan.attach, memory_dir=self._topic_memory(plan),
+            effort=plan.effort,
         )
 
     def _topic_memory(self, plan: TurnPlan) -> str:

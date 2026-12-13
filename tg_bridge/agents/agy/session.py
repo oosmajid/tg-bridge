@@ -45,6 +45,8 @@ def build_args(spec: SessionSpec) -> list[str]:
         args += ["--conversation", spec.resume_id]
     if spec.model and spec.model != DEFAULT_MODEL:
         args += ["--model", spec.model]
+    if spec.effort and spec.effort != DEFAULT_MODEL:
+        args += ["--effort", spec.effort]
     return args
 
 

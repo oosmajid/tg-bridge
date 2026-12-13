@@ -95,7 +95,7 @@ class CodexBackendContractTests(BackendContract, unittest.TestCase):
 
     def test_codex_capabilities_match_the_design(self) -> None:
         caps = self.contract_backend().capabilities
-        self.assertEqual(caps, Capabilities(live_mode=False, live_model=False, questions=False, cost_usd=False,
+        self.assertEqual(caps, Capabilities(live_mode=False, live_model=False, questions=True, cost_usd=False,
                                             images=True, preassigned_id=False))
 
     def test_codex_modes_default_to_bypass_labels_and_notes(self) -> None:
@@ -104,7 +104,7 @@ class CodexBackendContractTests(BackendContract, unittest.TestCase):
         self.assertTrue(all(m.note == "applies from your next message" for m in modes))
 
     def test_codex_models_are_empty_until_the_picker_passes_launcher_models(self) -> None:
-        self.assertEqual(self.contract_backend().models(mock.Mock()), ())
+        self.assertIn("default", self.contract_backend().models(mock.Mock()))
 
     def test_codex_backend_has_no_title_or_history_support(self) -> None:
         backend = self.contract_backend()

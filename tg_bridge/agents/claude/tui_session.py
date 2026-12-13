@@ -73,6 +73,8 @@ def build_tui_args(spec: SessionSpec, settings: str) -> list[str]:
         args += ["--session-id", spec.new_id]
     if spec.model:
         args += ["--model", spec.model]
+    if spec.effort:
+        args += ["--effort", spec.effort]
     return [*args, "--settings", with_memory(settings, spec.memory_dir)]
 
 

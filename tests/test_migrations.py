@@ -32,10 +32,12 @@ class FreshDatabaseTests(unittest.TestCase):
         with TempHome() as home:
             db = Database(Paths.from_home(home.home))
             try:
-                self.assertEqual(db.schema_version, 2)
-                self.assertEqual(migrations.LATEST_VERSION, 2)
+                self.assertEqual(db.schema_version, 3)
+                self.assertEqual(migrations.LATEST_VERSION, 3)
                 for table in BACKEND_TABLES:
                     self.assertIn("backend", _columns_of(db, table))
+                self.assertIn("effort", _columns_of(db, "sessions"))
+                self.assertIn("tools", _columns_of(db, "turns"))
                 self.assertNotIn("backend", _columns_of(db, "asks"))
                 self.assertNotIn("backend", _columns_of(db, "perm_rules"))
             finally:
@@ -109,7 +111,7 @@ class MigrationStepTests(unittest.TestCase):
                 schema_before = _schema(conn)
                 statements: list[str] = []
                 conn.set_trace_callback(statements.append)
-                self.assertEqual(migrations.migrate(conn), 2)
+                self.assertEqual(migrations.migrate(conn), 3)
                 conn.set_trace_callback(None)
                 self.assertEqual(_schema(conn), schema_before)
                 writes = [s for s in statements if s.lstrip().upper().startswith(
@@ -125,7 +127,7 @@ class MigrationStepTests(unittest.TestCase):
             conn = _connect(paths.db)
             try:
                 conn.execute("PRAGMA user_version = 1")  # the columns exist but the version was not bumped
-                self.assertEqual(migrations.migrate(conn), 2)
+                self.assertEqual(migrations.migrate(conn), 3)
             finally:
                 conn.close()
 

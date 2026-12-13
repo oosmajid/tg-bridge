@@ -26,6 +26,7 @@ class TopicKey:
     cwd: str
     mode: str
     model: str | None
+    effort: str | None = None
 
 
 def topic_launcher(config: Config, row: SessionRecord, topic: str) -> LauncherSpec:
@@ -49,8 +50,14 @@ def topic_model(row: SessionRecord) -> str | None:
     return row.model or None
 
 
+def topic_effort(row: SessionRecord) -> str | None:
+    """The reasoning effort of a turn: the session's effort, or None (the CLI default) when it is empty."""
+    return row.effort or None
+
+
 def topic_key(config: Config, row: SessionRecord, topic: str) -> TopicKey:
     """The TopicKey a turn of this topic would run with now. LauncherError when no launcher resolves."""
     launcher = topic_launcher(config, row, topic)
     return TopicKey(launcher_name=launcher.name, launcher_command=launcher.command,
-                    cwd=topic_cwd(config, row, topic), mode=topic_mode(config, row), model=topic_model(row))
+                    cwd=topic_cwd(config, row, topic), mode=topic_mode(config, row), model=topic_model(row),
+                    effort=topic_effort(row))

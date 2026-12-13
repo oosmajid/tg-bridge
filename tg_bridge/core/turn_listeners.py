@@ -27,7 +27,7 @@ from tg_bridge.core.handoff import HandoffService
 from tg_bridge.core.permissions import WaitObserver
 from tg_bridge.logging_ import Logger
 from tg_bridge.store.kv import KvRepo
-from tg_bridge.store.sessions import HistoryRepo, SessionRepo
+from tg_bridge.store.sessions import KNOWN_BACKENDS, HistoryRepo, SessionRepo
 
 SLASH_PREFIX = "slash:"
 
@@ -116,6 +116,7 @@ class AnswerCollector:
         self._lock = threading.Lock()
         self._texts: list[str] = []
         self._tools = 0
+        self._changed_files: list[str] = []
         self._result: TurnResult | None = None
         self._exit_code: int | None = None
 
@@ -125,8 +126,12 @@ class AnswerCollector:
                 with self._lock:
                     self._texts.append(event.text)
         elif isinstance(event, ToolStart):
+            files = _extract_changed_files(event)
             with self._lock:
                 self._tools += 1
+                for path in files:
+                    if path not in self._changed_files:
+                        self._changed_files.append(path)
         elif isinstance(event, TurnResult):
             with self._lock:
                 if self._result is None and self._exit_code is None:
@@ -157,6 +162,31 @@ class AnswerCollector:
     def exit_code(self) -> int | None:
         with self._lock:
             return self._exit_code
+
+    @property
+    def changed_files(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._changed_files)
+
+
+_WRITE_TOOL_NAMES = frozenset({
+    "fileChange", "Edit", "Write", "NotebookEdit",
+    "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file",
+})
+
+
+def _extract_changed_files(event: ToolStart) -> list[str]:
+    if event.name not in _WRITE_TOOL_NAMES or not isinstance(event.input, dict):
+        return []
+    out: list[str] = []
+    paths = event.input.get("paths")
+    if isinstance(paths, list):
+        out.extend(str(p) for p in paths if isinstance(p, str) and p)
+    for key in ("Path", "TargetFile", "AbsolutePath", "file_path", "path", "notebook_path"):
+        val = event.input.get(key)
+        if isinstance(val, str) and val and val not in out:
+            out.append(val)
+    return out
 
 
 class SessionRecorder:
@@ -190,7 +220,9 @@ class SessionRecorder:
             if not uuid or uuid == self._known:
                 return
             self._known = uuid
-        self._sessions.set_uuid(self._thread_id, uuid)
+        expected = self._backend if self._backend in KNOWN_BACKENDS else None
+        if not self._sessions.set_uuid(self._thread_id, uuid, expected_backend=expected):
+            return
         self._history.note_session(self._thread_id, uuid, self._text, self._cwd, self._launcher, self._backend)
 
     def on_event(self, event: AgentEvent) -> None:

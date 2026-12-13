@@ -617,11 +617,12 @@ class BurstScenarios(DispatcherCase):
 
 
     def test_a_batch_marks_its_rows_done_in_one_call(self) -> None:
-        with mock.patch.object(self.inbox, "done_many", wraps=self.inbox.done_many) as done_many, \
+        with mock.patch.object(self.inbox, "complete_with_active", wraps=self.inbox.complete_with_active) as complete, \
                 mock.patch.object(self.inbox, "done", wraps=self.inbox.done) as done:
             self.deliver_together((8001, "one"), (8002, "two"), (8003, "three"))
             self.assertTrue(self.idle())
-        done_many.assert_called_once_with([8001, 8002, 8003])
+        self.assertEqual(complete.call_count, 1)
+        self.assertEqual(complete.call_args[0][0], [8001, 8002, 8003])
         done.assert_not_called()
 
     def test_a_refused_batch_is_put_back_in_one_call(self) -> None:

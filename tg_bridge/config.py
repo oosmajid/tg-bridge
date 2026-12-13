@@ -32,6 +32,7 @@ CLAUDE_CONFIG_DIR = "~/.claude"
 CODEX_CONFIG_DIR = "~/.codex"
 AGY_CONFIG_DIR = "~/.gemini/antigravity-cli"
 MODEL_CHOICES = ("opus", "sonnet", "haiku", "fable", "default")
+EFFORT_CHOICES = ("low", "medium", "high", "xhigh", "default")
 EMPTY_LAUNCHER_MESSAGE = "the launcher is empty: set it in config (topics or launchers)"
 DEFAULT_TUI_SIZE = (50, 200)  # (rows, cols) of the TUI terminal; the config key is "COLSxROWS", default 200x50
 TUI_SIZE_MAX = 1000          # each side of tui_size, in cells
@@ -328,6 +329,10 @@ class Config:
         """The /model buttons: config 'models', else the built-in list."""
         return tuple(str(m) for m in self._data.get("models") or MODEL_CHOICES)
 
+    def efforts(self) -> tuple[str, ...]:
+        """The /effort choices: config 'efforts', else the built-in list."""
+        return tuple(str(e) for e in self._data.get("efforts") or EFFORT_CHOICES)
+
     def cwd_shortcuts(self) -> tuple[str, ...]:
         return tuple(str(p) for p in self._data.get("cwd_shortcuts") or [])
 
@@ -382,6 +387,8 @@ class Config:
         for spec in self._specs.values():
             if spec.command == command:
                 return spec
+        if command in self._specs:
+            return self._specs[command]
         argv = split_command(command)
         return LauncherSpec(name=command, backend=BACKEND_CLAUDE, command=command, argv=argv,
                             config_dir=expand_home(CLAUDE_CONFIG_DIR, self._home), configured=False)

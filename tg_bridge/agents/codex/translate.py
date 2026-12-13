@@ -26,6 +26,7 @@ Mapping:
   everything else (noise, reasoning, plans, unknown items) -> []
 """
 
+import re
 from types import MappingProxyType
 from typing import Any
 
@@ -40,6 +41,33 @@ TOOL_KINDS = frozenset({"commandExecution", "fileChange", "mcpToolCall", "webSea
 STREAM_CUT_INFO = frozenset({"responseStreamDisconnected", "responseStreamConnectionFailed"})
 TURN_STATUS = MappingProxyType({"completed": TurnStatus.OK, "interrupted": TurnStatus.INTERRUPTED,
                                 "failed": TurnStatus.ERROR})
+MISSING_THREAD_MARKERS = (
+    "thread not found",
+    "no such thread",
+    "unknown thread",
+    "thread does not exist",
+    "no rollout",
+    "rollout not found",
+    "cannot find thread",
+    "thread missing",
+    "session not found",
+    "no conversation found",
+)
+
+
+_MISSING_THREAD_RE = re.compile(
+    r"\b(?:thread|rollout|conversation|session)\b(?:\s+[^\s:,/]{1,80})?\s+(?:not found|missing|does not exist)\b"
+    r"|\b(?:no such|unknown|missing|cannot find)\s+(?:thread|rollout|conversation|session)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_missing_thread_error(message: str) -> bool:
+    """True only when a thread/resume RPC error explicitly indicates the saved thread/rollout is missing."""
+    lowered = (message or "").lower()
+    if any(marker in lowered for marker in MISSING_THREAD_MARKERS):
+        return True
+    return bool(_MISSING_THREAD_RE.search(lowered))
 TOOL_ERROR_CHARS = 200  # first line of a failure kept as ToolEnd.detail, as in the Claude translator
 
 
@@ -73,7 +101,8 @@ class CodexTranslator:
         if "error" in frame:
             message = _error_text(frame.get("error")) or "request failed"
             if method == RESUME:
-                return [TurnResult(status=TurnStatus.ERROR, answer=None, error=message, resume_failed=True)]
+                return [TurnResult(status=TurnStatus.ERROR, answer=None, error=message,
+                                   resume_failed=_is_missing_thread_error(message))]
             if method in (START, TURN_START):
                 return [TurnResult(status=TurnStatus.ERROR, answer=None, error=message)]
             return []

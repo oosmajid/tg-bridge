@@ -23,7 +23,7 @@ from tg_bridge.store.db import Database
 KNOWN_BACKENDS = ("claude", "codex", "agy")
 FIRST_TEXT_CHARS = 60
 HISTORY_LIST_LIMIT = 8
-_SESSION_COLUMNS = frozenset({"mode", "model", "launcher_pick", "cwd", "title", "backend"})
+_SESSION_COLUMNS = frozenset({"mode", "model", "effort", "launcher_pick", "cwd", "title", "backend"})
 
 
 def _folder(cwd: str) -> str:
@@ -54,10 +54,16 @@ class SessionRecord:
     last_active: str
     launcher_pick: str
     backend: str
+    effort: str = ""
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "SessionRecord":
-        values = {f.name: _text(row, f.name) for f in fields(cls) if f.name != "thread_id"}
+        keys = set(row.keys())
+        values = {
+            f.name: (_text(row, f.name) if f.name in keys else "")
+            for f in fields(cls)
+            if f.name != "thread_id"
+        }
         return cls(thread_id=int(row["thread_id"]), **values)
 
 
@@ -110,22 +116,29 @@ class SessionRepo:
         """Every topic's row, ordered by thread id (the deleted-topic probe walks them)."""
         return [SessionRecord.from_row(row) for row in self._db.query("SELECT * FROM sessions ORDER BY thread_id")]
 
-    def ensure(self, thread_id: int, name: str, claude_launcher: str, cwd: str, mode: str = "") -> bool:
+    def ensure(self, thread_id: int, name: str, claude_launcher: str, cwd: str, mode: str = "",
+               backend: str = "claude") -> bool:
         """Creates the topic's row if it is missing (INSERT OR IGNORE: an existing row is never changed).
 
-        `claude_launcher` is the only writer of sessions.launcher and must be a Claude launcher command. Returns True
-        when a row was created.
+        Returns True when a row was created.
         """
+        resolved_backend = _check_backend(backend) if backend else "claude"
         created = self._db.execute(
-            "INSERT OR IGNORE INTO sessions(thread_id, name, uuid, launcher, cwd, created, mode) "
-            "VALUES(?,?,'',?,?,?,?)",
-            (thread_id, name, claude_launcher, cwd, utc_stamp(self._clock.now()), mode),
+            "INSERT OR IGNORE INTO sessions(thread_id, name, uuid, launcher, cwd, created, mode, backend) "
+            "VALUES(?,?,'',?,?,?,?,?)",
+            (thread_id, name, claude_launcher, cwd, utc_stamp(self._clock.now()), mode, resolved_backend),
         )
         return created == 1
 
-    def set_uuid(self, thread_id: int, uuid: str) -> None:
-        """Stores the session id the topic runs on now."""
+    def set_uuid(self, thread_id: int, uuid: str, *, expected_backend: str | None = None) -> bool:
+        """Stores the session id the topic runs on now. When expected_backend is given, updates only if the row still
+        belongs to that backend, preventing a stale recorder from stamping a foreign UUID after a launcher switch."""
+        if expected_backend is not None:
+            return self._db.execute(
+                "UPDATE sessions SET uuid=? WHERE thread_id=? AND backend=?", (uuid, thread_id, expected_backend)
+            ) == 1
         self._db.execute("UPDATE sessions SET uuid=? WHERE thread_id=?", (uuid, thread_id))
+        return True
 
     def new_session(self, thread_id: int) -> None:
         """Forgets the current session id (/new): it moves to prev_uuid, and uuid becomes ''.
@@ -161,6 +174,9 @@ class SessionRepo:
     def set_model(self, thread_id: int, model: str) -> None:
         self._set_column(thread_id, "model", model)
 
+    def set_effort(self, thread_id: int, effort: str) -> None:
+        self._set_column(thread_id, "effort", effort)
+
     def set_launcher_pick(self, thread_id: int, pick: str) -> None:
         """The /launcher choice. It never changes sessions.launcher, which stays a Claude command."""
         self._set_column(thread_id, "launcher_pick", pick)
@@ -174,6 +190,26 @@ class SessionRepo:
     def set_backend(self, thread_id: int, backend: str) -> None:
         """Which backend the topic runs on now. Raises ValueError for an unknown backend."""
         self._set_column(thread_id, "backend", _check_backend(backend))
+
+    def apply_backend_switch(self, thread_id: int, launcher_pick: str, backend: str, model: str) -> None:
+        """Atomically switches a topic to another backend: stores launcher_pick, backend, model and starts a new session."""
+        resolved = _check_backend(backend)
+        with self._db.tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET launcher_pick=?, backend=?, model=?, "
+                "prev_uuid=CASE WHEN uuid!='' THEN uuid ELSE prev_uuid END, uuid='' WHERE thread_id=?",
+                (launcher_pick, resolved, model, thread_id),
+            )
+
+    def reset_for_backend(self, thread_id: int, backend: str) -> None:
+        """Atomically clears an incompatible session id and model when a topic's configured backend changed."""
+        resolved = _check_backend(backend)
+        with self._db.tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET backend=?, model='', "
+                "prev_uuid=CASE WHEN uuid!='' THEN uuid ELSE prev_uuid END, uuid='' WHERE thread_id=?",
+                (resolved, thread_id),
+            )
 
     def most_recent_thread(self) -> int | None:
         """The topic with the latest last_active (the outage notice goes there), or None when there are no topics.

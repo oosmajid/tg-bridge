@@ -58,18 +58,38 @@ def proxy_url(paths: Paths, env: Mapping[str, str], log: LogFn) -> str | None:
 
 
 class OpenerCache:
-    """Builds one urllib opener on first use and returns it on every later call. Thread-safe."""
+    """Builds one urllib opener on first use and returns it on every later call. Thread-safe.
+
+    reset() drops the cached opener so a restarted or reconfigured local proxy is picked up cleanly.
+    resolved_proxy() returns the last resolved proxy URL (resolving lazily if needed) for child tools such as edge-tts.
+    """
 
     def __init__(self, resolve_proxy: Callable[[], str | None]) -> None:
         self._resolve_proxy = resolve_proxy
         self._lock = threading.Lock()
         self._opener: urllib.request.OpenerDirector | None = None
+        self._proxy: str | None = None
+        self._resolved = False
 
     def get(self) -> urllib.request.OpenerDirector:
         with self._lock:
             if self._opener is None:
-                self._opener = self._build(self._resolve_proxy())
+                self._proxy = self._resolve_proxy()
+                self._resolved = True
+                self._opener = self._build(self._proxy)
             return self._opener
+
+    def resolved_proxy(self) -> str | None:
+        with self._lock:
+            if not self._resolved:
+                self._proxy = self._resolve_proxy()
+                self._resolved = True
+            return self._proxy
+
+    def reset(self) -> None:
+        with self._lock:
+            self._opener = None
+            self._resolved = False
 
     @staticmethod
     def _build(proxy: str | None) -> urllib.request.OpenerDirector:
